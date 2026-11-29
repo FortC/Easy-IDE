@@ -129,15 +129,24 @@ fn scan_content(root: &std::path::Path, notes: &[(String, String)], q: &str) -> 
     hits
 }
 
-/// 标签搜索：精确标签或其子级标签下的全部笔记
+/// 标签搜索：精确标签或其子级标签（`tag/...`）下的全部笔记
 #[tauri::command]
 pub fn search_by_tag(state: State<'_, AppState>, tag: String) -> Result<Vec<FileHit>, String> {
-    let t = tag.trim().to_lowercase();
+    let t = tag.trim().trim_start_matches('#').trim().to_lowercase();
+    if t.is_empty() {
+        return Ok(vec![]);
+    }
+    let prefix = format!("{}/", t);
     with_engine(&state, |engine, _| {
         Ok(engine
             .notes
             .values()
-            .filter(|n| n.tags.iter().any(|g| g.to_lowercase().starts_with(&t)))
+            .filter(|n| {
+                n.tags.iter().any(|g| {
+                    let gl = g.to_lowercase();
+                    gl == t || gl.starts_with(&prefix)
+                })
+            })
             .map(|n| FileHit {
                 path: n.path.clone(),
                 title: n.title.clone(),

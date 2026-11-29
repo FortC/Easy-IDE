@@ -1,7 +1,7 @@
 <template>
   <div class="jot-panel">
     <div class="emd-panel-header">
-      <span>{{ t("ab.notes") }}</span>
+      <span>{{ t("ab.jots") }}</span>
       <button class="jot-new-btn" :title="t('jot.newJot')" @click="createJot">
         <Icon name="plus" :size="13" />
       </button>
@@ -95,8 +95,13 @@ async function onJotMenu(key: string) {
   if (key === "open" && n) { await openJot(n); }
   else if (key === "duplicate" && n) { await duplicateJot(n); }
   else if (key === "delete" && n) {
-    if (!confirm(tf("fe.confirmDel", { name: n.title }))) return;
-    try { await api.deletePath(n.path); indexStore.rebuild(); } catch (e) { alert(String(e)); }
+    if (!(await ui.confirm(tf("fe.confirmDel", { name: n.title }), { title: t("fe.delete"), danger: true }))) return;
+    try {
+      await api.deletePath(n.path);
+      editor.removePath(n.path);
+      if (ui.view === "jot" && !editor.activePath) ui.view = "editor";
+      void indexStore.rebuild();
+    } catch (e) { ui.notify(String(e), "error"); }
   }
   else if (key === "batchDelete") { await batchDelete(); }
 }
@@ -138,12 +143,15 @@ async function openJot(n: NoteIndex, ev?: MouseEvent) {
 /** 批量删除选中 */
 async function batchDelete() {
   if (multiSelected.value.size === 0) return;
-  if (!confirm(tf("jot.batchDelConfirm", { n: multiSelected.value.size }))) return;
+  if (!(await ui.confirm(tf("jot.batchDelConfirm", { n: multiSelected.value.size }), { title: t("fe.delete"), danger: true }))) return;
   try {
-    await api.deleteFiles(Array.from(multiSelected.value));
+    const targets = Array.from(multiSelected.value);
+    await api.deleteFiles(targets);
+    for (const p of targets) editor.removePath(p);
+    if (ui.view === "jot" && !editor.activePath) ui.view = "editor";
     multiSelected.value = new Set();
-    indexStore.rebuild();
-  } catch (e) { alert(String(e)); }
+    void indexStore.rebuild();
+  } catch (e) { ui.notify(String(e), "error"); }
 }
 
 /** 复制副本 */
@@ -151,7 +159,7 @@ async function duplicateJot(n: NoteIndex) {
   try {
     await api.duplicateFile(n.path);
     indexStore.rebuild();
-  } catch (e) { alert(String(e)); }
+  } catch (e) { ui.notify(String(e), "error"); }
 }
 
 async function createJot() {

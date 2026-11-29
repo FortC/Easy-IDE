@@ -172,17 +172,24 @@ pub async fn build_goal_run(
     }
     let module_rel = rel_of(&root, &module_abs);
 
-    // 设置与工具链环境（含 PATH 注入）一次加载，供工具解析与 spawn 共用
+    // 设置、工作区工具链环境（含 .idea JDK 与全局 JVM 内存）与生效 Maven 配置一次加载
     let bg_app = app.clone();
-    let (settings, env) = tauri::async_runtime::spawn_blocking(move || {
+    let root_bg = root.clone();
+    let is_maven = args.kind == "maven";
+    let (settings, env, eff_mvn) = tauri::async_runtime::spawn_blocking(move || {
         let settings = crate::config::load_settings(&bg_app);
-        let env = crate::toolchain::build_env(&settings);
-        (settings, env)
+        let env = crate::toolchain::build_env_for_workspace(&settings, Some(&root_bg));
+        let eff_mvn = if is_maven {
+            maven::resolve_effective_maven(&root_bg, &settings)
+        } else {
+            maven::EffectiveMavenConfig::default()
+        };
+        (settings, env, eff_mvn)
     })
     .await
     .map_err(|e| format!("后台任务异常：{}", e))?;
 
-    let (exe, prefix_args) = match args.kind.as_str() {
+    let (exe, mut prefix_args) = match args.kind.as_str() {
         "maven" => {
             let mvn = resolve_maven(&module_abs, &root, &settings)?;
             let pom = join_rel(&module_rel, "pom.xml");
@@ -241,6 +248,49 @@ pub async fn build_goal_run(
         return Err("目标参数为空".to_string());
     }
 
+    // Maven 自动继承「项目 .idea → 全局设置」中的 settings.xml / 本地仓库 / 离线 / 跳过测试 / 并行线程
+    if is_maven {
+        if !maven::has_settings_flag(&goal_args)
+            && !eff_mvn.settings_file.is_empty()
+            && Path::new(&eff_mvn.settings_file).is_file()
+        {
+            prefix_args.push("-s".to_string());
+            prefix_args.push(eff_mvn.settings_file);
+        }
+        if !maven::has_repo_local_flag(&goal_args) && !eff_mvn.local_repository.is_empty() {
+            prefix_args.push(format!("-Dmaven.repo.local={}", eff_mvn.local_repository));
+        }
+        if eff_mvn.offline
+            && !goal_args.iter().any(|a| a == "-o" || a == "--offline")
+        {
+            prefix_args.push("-o".to_string());
+        }
+        let is_test_goal = goal_args.iter().any(|a| a == "test" || a.ends_with(":test"));
+        let is_dep_goal = goal_args.iter().any(|a| a.starts_with("dependency:"));
+        if eff_mvn.skip_tests
+            && !is_test_goal
+            && !is_dep_goal
+            && !goal_args.iter().any(|a| a.contains("skipTests"))
+        {
+            prefix_args.push("-DskipTests".to_string());
+        }
+        let supports_threads = goal_args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "compile" | "test-compile" | "package" | "install" | "verify"
+            )
+        }) && !goal_args.iter().any(|a| a.contains(":run") || a.starts_with("dependency:"));
+        if !eff_mvn.threads.is_empty()
+            && supports_threads
+            && !goal_args
+                .iter()
+                .any(|a| a == "-T" || a == "--threads" || a.starts_with("-T"))
+        {
+            prefix_args.push("-T".to_string());
+            prefix_args.push(eff_mvn.threads);
+        }
+    }
+
     let mut argv = prefix_args;
     argv.extend(goal_args);
     let display = display_command(&exe, &argv);
@@ -250,6 +300,209 @@ pub async fn build_goal_run(
 
     let (id, pid) = spawn_streaming_detached_argv(app, exe, argv, root, env);
     Ok(BuildRunResult { id, pid, command: display })
+}
+
+// ---------------- IDEA 小锤子：前后端免重启快速构建辅助 ----------------
+
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct HotSyncResult {
+    /// 同步到已展开 webapp 目录的前端静态资源文件数（html/js/css/jsp 等）
+    pub webapp_files: usize,
+    /// 同步到 WEB-INF/classes 的编译产物（.class / 资源文件）数
+    pub class_files: usize,
+    /// 命中的目标展开目录（工作区相对路径）
+    pub targets: Vec<String>,
+}
+
+/// 递归增量拷贝：仅拷贝目标不存在或源文件修改时间更新的文件（跳过 excluded 子目录名）
+fn sync_dir_newer(src: &Path, dst: &Path, skip_subpaths: &[&str], rel_prefix: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return 0;
+    };
+    let mut copied = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let child_rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", rel_prefix, name)
+        };
+        if skip_subpaths.iter().any(|s| child_rel.eq_ignore_ascii_case(s)) {
+            continue;
+        }
+        let s_path = entry.path();
+        let d_path = dst.join(&name);
+        let Ok(s_meta) = entry.metadata() else {
+            continue;
+        };
+        if s_meta.is_dir() {
+            copied += sync_dir_newer(&s_path, &d_path, skip_subpaths, &child_rel);
+        } else if s_meta.is_file() {
+            let need = match std::fs::metadata(&d_path) {
+                Ok(d_meta) => {
+                    let sm = s_meta.modified().ok();
+                    let dm = d_meta.modified().ok();
+                    sm.is_none() || dm.is_none() || sm > dm || s_meta.len() != d_meta.len()
+                }
+                Err(_) => true,
+            };
+            if need {
+                if let Some(p) = d_path.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                if std::fs::copy(&s_path, &d_path).is_ok() {
+                    copied += 1;
+                }
+            }
+        }
+    }
+    copied
+}
+
+/// 在模块的 `target/` 下寻找已展开的 WAR / Webapp 目录（含 `WEB-INF` 子目录）
+fn find_exploded_webapp_dirs(module_dir: &Path) -> Vec<PathBuf> {
+    let target = module_dir.join("target");
+    let Ok(entries) = std::fs::read_dir(&target) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() && p.join("WEB-INF").is_dir() {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// 快速热同步：把 `src/main/webapp` 静态前端文件与 `target/classes` 编译产物同步到已展开 WAR 目录，
+/// 配合 Tomcat / JRebel / DevTools 无需重启服务即可直接生效。
+#[tauri::command]
+pub async fn quick_sync_hot_assets(
+    state: State<'_, AppState>,
+    module_dirs: Option<Vec<String>>,
+    include_classes: Option<bool>,
+) -> Result<HotSyncResult, String> {
+    let root = super::recipe_cmd::vault_root(&state)?;
+    let sync_classes = include_classes.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(dirs) = module_dirs {
+            for rel in dirs {
+                if let Ok(abs) = normalize_inside(&root, &rel) {
+                    if abs.is_dir() && !candidates.contains(&abs) {
+                        candidates.push(abs);
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            // 自动扫描工作区（至多 4 层）包含 src/main/webapp 或 pom.xml 的模块
+            for entry in walkdir::WalkDir::new(&root)
+                .max_depth(4)
+                .into_iter()
+                .filter_entry(|e| {
+                    let n = e.file_name().to_string_lossy();
+                    !matches!(
+                        n.as_ref(),
+                        "target" | "node_modules" | "dist" | "build" | ".git" | ".svn" | ".easyide" | ".idea"
+                    )
+                })
+                .flatten()
+            {
+                if entry.file_type().is_dir()
+                    && (entry.path().join("src").join("main").join("webapp").is_dir()
+                        || entry.path().join("target").join("classes").is_dir())
+                {
+                    candidates.push(entry.path().to_path_buf());
+                }
+            }
+        }
+
+        let mut webapp_files = 0usize;
+        let mut class_files = 0usize;
+        let mut targets = Vec::new();
+        for mod_dir in candidates {
+            let exploded_list = find_exploded_webapp_dirs(&mod_dir);
+            if exploded_list.is_empty() {
+                continue;
+            }
+            let webapp_src = mod_dir.join("src").join("main").join("webapp");
+            let classes_src = mod_dir.join("target").join("classes");
+            for exp in exploded_list {
+                let mut touched = false;
+                if webapp_src.is_dir() {
+                    let n = sync_dir_newer(&webapp_src, &exp, &["WEB-INF/classes", "WEB-INF/lib"], "");
+                    if n > 0 {
+                        webapp_files += n;
+                        touched = true;
+                    }
+                }
+                if sync_classes && classes_src.is_dir() {
+                    let dst_cls = exp.join("WEB-INF").join("classes");
+                    if dst_cls.is_dir() {
+                        let n = sync_dir_newer(&classes_src, &dst_cls, &[], "");
+                        if n > 0 {
+                            class_files += n;
+                            touched = true;
+                        }
+                    }
+                }
+                if touched {
+                    targets.push(rel_of(&root, &exp));
+                }
+            }
+        }
+        Ok(HotSyncResult {
+            webapp_files,
+            class_files,
+            targets,
+        })
+    })
+    .await
+    .map_err(|e| format!("后台任务异常：{}", e))?
+}
+
+/// 扫描工作区中的前端构建目标（package.json 含 build 脚本，深度 ≤ 3，排除 node_modules/target/dist）
+#[tauri::command]
+pub async fn build_list_frontend_targets(
+    state: State<'_, AppState>,
+) -> Result<Vec<BuildTarget>, String> {
+    let root = super::recipe_cmd::vault_root(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for entry in walkdir::WalkDir::new(&root)
+            .max_depth(3)
+            .into_iter()
+            .filter_entry(|e| {
+                let n = e.file_name().to_string_lossy();
+                !matches!(
+                    n.as_ref(),
+                    "node_modules" | "target" | "dist" | "build" | ".git" | ".svn" | ".easyide" | ".idea"
+                )
+            })
+            .flatten()
+        {
+            if entry.file_type().is_file() && entry.file_name() == "package.json" {
+                let Some(dir) = entry.path().parent() else { continue };
+                let scripts = npm_scripts(dir);
+                if scripts.iter().any(|s| s == "build" || s.starts_with("build:")) {
+                    let rel = rel_of(&root, dir);
+                    out.push(BuildTarget {
+                        kind: "npm".into(),
+                        dir: rel.clone(),
+                        file: join_rel(&rel, "package.json"),
+                        name: dir_name(dir),
+                        scripts,
+                        pm: npm_pm(dir),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("后台任务异常：{}", e))?
 }
 
 // ---------------- 工具解析 ----------------
@@ -413,5 +666,27 @@ mod tests {
             display_command(&exe, &args),
             "\"C:\\maven home\\bin\\mvn.cmd\" -f \"a b/pom.xml\" install"
         );
+    }
+
+    #[test]
+    fn sync_dir_newer_copies_changed_and_skips_protected() {
+        let base = std::env::temp_dir().join(format!("easyide-hotsync-{}", uuid::Uuid::new_v4()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(src.join("js")).unwrap();
+        std::fs::create_dir_all(src.join("WEB-INF/lib")).unwrap();
+        std::fs::write(src.join("js/app.js"), "console.log(1);").unwrap();
+        std::fs::write(src.join("WEB-INF/lib/a.jar"), "jar").unwrap();
+
+        let n1 = sync_dir_newer(&src, &dst, &["WEB-INF/lib"], "");
+        assert_eq!(n1, 1);
+        assert!(dst.join("js/app.js").is_file());
+        assert!(!dst.join("WEB-INF/lib/a.jar").exists());
+
+        // 未变更再次同步应拷贝 0 个文件
+        let n2 = sync_dir_newer(&src, &dst, &["WEB-INF/lib"], "");
+        assert_eq!(n2, 0);
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }

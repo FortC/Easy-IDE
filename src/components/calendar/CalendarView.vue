@@ -345,7 +345,7 @@ async function saveTplEdit() {
     try {
       await api.writeTextFile(tplEditing.value.path, tplContent.value);
     } catch (e) {
-      alert(String(e));
+      ui.notify(String(e), "error");
     }
   } else {
     settings.data.log_template = tplContent.value;
@@ -354,13 +354,13 @@ async function saveTplEdit() {
 }
 
 async function createLogTpl() {
-  const name = prompt(t("cal.tplNamePh"));
+  const name = await ui.prompt("新建日志模板", { placeholder: t("cal.tplNamePh") });
   if (!name || !name.trim()) return;
   const dir = logTemplatesDir();
   let rel = `${dir}/${name.trim()}.md`;
   try {
     if (await api.pathExists(rel)) {
-      alert(t("cal.tplExists"));
+      ui.notify(t("cal.tplExists"), "error");
       return;
     }
     await api.writeTextFile(rel, LOG_TEMPLATE_STARTER);
@@ -368,13 +368,16 @@ async function createLogTpl() {
     await refreshLogTemplates();
     await loadTpl(logTemplates.value.find((x) => x.path === rel) ?? null);
   } catch (e) {
-    alert(String(e));
+    ui.notify(String(e), "error");
   }
 }
 
 async function renameLogTpl() {
   if (!tplEditing.value) return;
-  const name = prompt(t("cal.tplNamePh"), tplEditing.value.name);
+  const name = await ui.prompt(t("cal.tplRename"), {
+    initial: tplEditing.value.name,
+    placeholder: t("cal.tplNamePh"),
+  });
   if (!name || !name.trim() || name.trim() === tplEditing.value.name) return;
   try {
     const newPath = await api.renamePath(tplEditing.value.path, name.trim());
@@ -383,13 +386,13 @@ async function renameLogTpl() {
     await loadTpl(logTemplates.value.find((x) => x.path === newPath) ?? null);
     if (logTplName.value) logTplName.value = logTemplates.value.find((x) => x.path === newPath)?.name ?? logTplName.value;
   } catch (e) {
-    alert(String(e));
+    ui.notify(String(e), "error");
   }
 }
 
 async function deleteLogTpl() {
   if (!tplEditing.value) return;
-  if (!confirm(tf("cal.tplDelConfirm", { name: tplEditing.value.name }))) return;
+  if (!(await ui.confirm(tf("cal.tplDelConfirm", { name: tplEditing.value.name }), { title: t("c.delete"), danger: true }))) return;
   try {
     const path = tplEditing.value.path;
     const name = tplEditing.value.name;
@@ -403,7 +406,7 @@ async function deleteLogTpl() {
     }
     await loadTpl(null);
   } catch (e) {
-    alert(String(e));
+    ui.notify(String(e), "error");
   }
 }
 
@@ -626,6 +629,8 @@ async function openFile(f: { path: string; kind: string }) {
   } else if (f.kind === "graph") {
     ui.graphPath = f.path;
     ui.view = "graph";
+  } else if (f.kind === "image") {
+    ui.imagePreview = f.path;
   } else {
     await editor.openNote(f.path);
     ui.view = "editor";

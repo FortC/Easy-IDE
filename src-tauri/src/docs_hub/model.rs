@@ -152,10 +152,10 @@ pub fn manual_category(path: &str, mapping: &BTreeMap<String, String>) -> Option
         if k.is_empty() {
             continue;
         }
-        if path == k || path.starts_with(&format!("{}/", k)) {
-            if best.map(|b| k.len() > b.len()).unwrap_or(true) {
-                best = Some(k);
-            }
+        if (path == k || path.starts_with(&format!("{}/", k)))
+            && best.map(|b| k.len() > b.len()).unwrap_or(true)
+        {
+            best = Some(k);
         }
     }
     best.and_then(|k| mapping.get(k).cloned())

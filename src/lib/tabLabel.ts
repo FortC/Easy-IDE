@@ -86,17 +86,7 @@ export function tabLabel(path: string, limit = 10): string {
     return abbr + ext;
   }
 
-  // 规则 3：驼峰 → 逐词首字母（KnowledgeBaseService → KBS）
-  const camel = segments(stem);
-  if (camel.length >= 2) {
-    let abbr = camel.map(initialOf).join("");
-    if (abbr.length + ext.length > limit) {
-      abbr = abbr.slice(0, Math.max(1, limit - ext.length));
-    }
-    return abbr + ext;
-  }
-
-  // 规则 4：长连续串 → 去元音保辅音骨架
+  // 规则 3：单段长连续串 → 去元音保辅音骨架
   const skel = skeleton(stem);
   if (skel.length + ext.length > limit) {
     return stem.slice(0, Math.max(1, limit - ext.length)) + ext;

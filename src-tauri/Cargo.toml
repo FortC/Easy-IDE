@@ -1,8 +1,8 @@
 [package]
 name = "easyide"
-version = "0.2.7"
+version = "0.3.0"
 description = "EasyIDE - 轻量极速的 AI 代码 IDE"
-authors = ["clb"]
+authors = ["Caoyuhao"]
 edition = "2021"
 
 [lib]

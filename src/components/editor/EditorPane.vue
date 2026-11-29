@@ -3,23 +3,63 @@
     <!-- 多标签栏 -->
     <EditorTabs />
 
-    <!-- 头部：标题 + 全量格式工具 + 操作 -->
+    <!-- 头部：后退前进导航 + 仿 IDEA 面包屑路径导航 + 文件名内联重命名 + 格式工具 + 操作 -->
     <div class="ep-header">
-      <div class="ep-title" :title="editor.activePath" @click="startRename">
-        <Icon :name="editor.isDirty ? 'pencil' : 'file-text'" :size="13" class="ep-title-icon" />
-        <input
-          v-if="renaming"
-          ref="renameInput"
-          v-model="renameVal"
-          class="ep-rename-input"
-          @keydown.enter="confirmRename"
-          @keydown.esc="cancelRename"
-          @blur="confirmRename"
-          @click.stop
-        />
-        <span v-else class="ep-title-text">{{ title }}</span>
-        <span v-if="editor.isDirty && !renaming" class="ep-dirty-dot" :title="t('ed.unsaved')" />
-        <Icon v-if="!renaming" name="pencil" :size="11" class="ep-rename-hint" :title="t('ed.renameHint')" />
+      <div v-if="navState.back > 0 || navState.fwd > 0" class="ep-nav-group">
+        <button
+          class="ep-nav-btn"
+          :disabled="navState.back === 0"
+          title="返回上一个跳转位置 (Ctrl+Alt+←)"
+          aria-label="返回上一个跳转位置"
+          @click="goNav('back')"
+        >
+          <Icon name="chevron-left" :size="13" />
+        </button>
+        <button
+          class="ep-nav-btn"
+          :disabled="navState.fwd === 0"
+          title="前进到下一个位置 (Ctrl+Alt+→)"
+          aria-label="前进到下一个位置"
+          @click="goNav('fwd')"
+        >
+          <Icon name="chevron-right" :size="13" />
+        </button>
+      </div>
+      <div v-if="editor.isOpen" ref="crumbsEl" class="ep-crumbs">
+        <template v-for="c in crumbDirs" :key="c.path">
+          <button
+            class="ep-crumb-dir"
+            :title="`${t('ed.locateDir')} (${c.path})`"
+            @click="locateBreadcrumbDir(c.path)"
+          >
+            <span>{{ c.name }}</span>
+          </button>
+          <Icon name="chevron-right" :size="11" class="ep-crumb-sep" />
+        </template>
+        <div class="ep-title" :title="editor.activePath" @click="startRename">
+          <Icon
+            :name="editor.isDirty ? 'pencil' : iconForFile(editor.activePath)"
+            :size="13"
+            class="ep-title-icon"
+          />
+          <input
+            v-if="renaming"
+            ref="renameInput"
+            v-model="renameVal"
+            class="ep-rename-input"
+            @keydown.enter="confirmRename"
+            @keydown.esc="cancelRename"
+            @blur="confirmRename"
+            @click.stop
+          />
+          <span v-else class="ep-title-text">{{ title }}</span>
+          <span v-if="editor.isDirty && !renaming" class="ep-dirty-dot" :title="t('ed.unsaved')" />
+          <Icon v-if="!renaming" name="pencil" :size="11" class="ep-rename-hint" :title="t('ed.renameHint')" />
+        </div>
+      </div>
+      <div v-else class="ep-title">
+        <Icon name="file-text" :size="13" class="ep-title-icon" />
+        <span class="ep-title-text">{{ title }}</span>
       </div>
 
       <!-- 格式工具：全量内联，窄窗口内部横向滚动（仅 md） -->
@@ -34,6 +74,46 @@
       <div v-else class="ep-flex-spacer" />
 
       <div class="ep-actions">
+        <!-- .properties 文件专属：仿 IDEA Native-to-ASCII \uXXXX 中文可读解码开关 -->
+        <button
+          v-if="isPropsFile"
+          class="ep-txt-btn"
+          :class="{ 'is-open': editor.decodePropsUnicode }"
+          :title="t('ed.decodePropTip')"
+          @click="editor.toggleDecodeProps()"
+        >
+          <Icon name="languages" :size="12" />
+          {{ t("ed.decodeProp") }}
+        </button>
+        <!-- 代码行级提交追溯与当前行提交查看（仿 IDEA Annotate / Blame） -->
+        <button
+          v-if="editor.isOpen && !isMdFile && vault.vcsKind !== 'none'"
+          class="ep-txt-btn"
+          :class="{ 'is-open': blameOn }"
+          title="开启/关闭每行提交追溯（在行号旁显示每行对应的提交号与作者，点击可看提交详情）"
+          @click="toggleBlame"
+        >
+          <Icon name="clock" :size="12" />
+          追溯
+        </button>
+        <button
+          v-if="editor.isOpen && !isMdFile && vault.vcsKind !== 'none'"
+          class="ep-txt-btn"
+          :title="`查看当前第 ${editor.cursorLine} 行是哪次提交修改的`"
+          @click="inspectActiveLine"
+        >
+          <Icon name="git-branch" :size="12" />
+          本行提交
+        </button>
+        <!-- 一键在左侧项目树中定位当前打开文件 -->
+        <button
+          v-if="editor.isOpen"
+          class="ep-txt-btn"
+          :title="t('fe.locate')"
+          @click="vault.locatePath(editor.activePath, { openPanel: true, flash: true })"
+        >
+          <Icon name="crosshair" :size="12" />
+        </button>
         <!-- 引用笔记：搜索并插入 [[ ]] 双链（与引用块 > 区分） -->
         <button
           v-if="isMdFile"
@@ -225,57 +305,123 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import Icon from "../common/Icon.vue";
 import DropdownMenu, { type DropItem } from "../common/DropdownMenu.vue";
-import InputDialog from "../common/InputDialog.vue";
 import SourceEditor from "./SourceEditor.vue";
-import PreviewView from "./PreviewView.vue";
 import EditorTabs from "./EditorTabs.vue";
 import { useEditorStore } from "../../stores/editor";
 import { useUiStore } from "../../stores/ui";
 import { useSettingsStore } from "../../stores/settings";
 import { useVaultStore } from "../../stores/vault";
 import { useNotesIndexStore } from "../../stores/notesIndex";
-import { api } from "../../ipc/tauri";
-import { exportHtml, exportMarkdown, exportPdf } from "../../lib/export";
-import { addTagToContent } from "../../lib/tags";
-import { applyTemplateVars, listTemplates } from "../../lib/template";
-import { isMarkdown } from "../../lib/filetypes";
-import { useAgentStore } from "../../stores/agent";
+import { iconForFile, isMarkdown } from "../../lib/filetypes";
 import { t, tf } from "../../i18n";
+
+const PreviewView = defineAsyncComponent(() => import("./PreviewView.vue"));
+const InputDialog = defineAsyncComponent(() => import("../common/InputDialog.vue"));
 
 const editor = useEditorStore();
 const ui = useUiStore();
 const settings = useSettingsStore();
 const vault = useVaultStore();
 const indexStore = useNotesIndexStore();
-const agentStore = useAgentStore();
 const menuOpen = ref(false);
 const moreBtn = ref<HTMLElement>();
 const bodyEl = ref<HTMLElement>();
+const crumbsEl = ref<HTMLElement>();
 const splitRatio = ref(50);
+const blameOn = ref(false);
+const navState = reactive({ back: 0, fwd: 0 });
+
+async function goNav(dir: "back" | "fwd") {
+  const m = await import("../../lib/gotoDef");
+  const cur = editor.activePath ? { path: editor.activePath, line: editor.cursorLine } : null;
+  const loc = dir === "back" ? m.popNavBack(cur) : m.popNavForward(cur);
+  if (!loc) return;
+  if (loc.path === editor.activePath) {
+    window.dispatchEvent(new CustomEvent("emd-goto-line", { detail: Math.max(0, loc.line - 1) }));
+  } else {
+    await editor.openNote(loc.path, { line: Math.max(0, loc.line - 1) });
+  }
+}
+
+const onNavState = (e: Event) => {
+  const d = (e as CustomEvent<{ back: number; fwd: number }>).detail;
+  if (d) {
+    navState.back = d.back;
+    navState.fwd = d.fwd;
+  }
+};
+const onNavGo = (e: Event) => {
+  const dir = (e as CustomEvent<"back" | "fwd">).detail;
+  if (dir === "back" || dir === "fwd") void goNav(dir);
+};
+onMounted(() => {
+  window.addEventListener("emd-nav-state", onNavState);
+  window.addEventListener("emd-nav-go", onNavGo);
+});
+onUnmounted(() => {
+  window.removeEventListener("emd-nav-state", onNavState);
+  window.removeEventListener("emd-nav-go", onNavGo);
+});
+
+function toggleBlame() {
+  blameOn.value = !blameOn.value;
+  window.dispatchEvent(new CustomEvent("emd-toggle-blame", { detail: blameOn.value }));
+}
+
+function inspectActiveLine() {
+  if (!editor.activePath) return;
+  void import("../../lib/editorVcs").then((m) =>
+    m.inspectLineCommit(editor.activePath, editor.cursorLine),
+  );
+}
 
 /** 当前活动文档是否 markdown：决定 md 工具栏/预览是否显示 */
 const isMdFile = computed(() => isMarkdown(editor.activePath));
+/** 当前活动文档是否 .properties（支持 \uXXXX 转义实时中文解码显示） */
+const isPropsFile = computed(() => /\.properties$/i.test(editor.activePath));
+
+/** 仿 IDEA 面包屑：拆出父目录层级供点击直达项目树 */
+const crumbDirs = computed(() => {
+  if (!editor.activePath) return [];
+  const parts = editor.activePath.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (parts.length <= 1) return [];
+  const dirs = parts.slice(0, -1);
+  return dirs.map((name, idx) => ({
+    name,
+    path: dirs.slice(0, idx + 1).join("/"),
+  }));
+});
+
+function locateBreadcrumbDir(dirPath: string) {
+  void vault.locatePath(dirPath, { openPanel: true, flash: true, expandSelf: true });
+}
+
+watch(
+  () => editor.activePath,
+  () => {
+    void nextTick(() => {
+      if (crumbsEl.value) crumbsEl.value.scrollLeft = crumbsEl.value.scrollWidth;
+    });
+  },
+  { immediate: true },
+);
 
 // ---- 模板下拉 ----
 const tplOpen = ref(false);
 const tplBtn = ref<HTMLElement>();
 const templates = ref<{ name: string; path: string }[]>([]);
 watch(tplOpen, async (v) => {
-  if (v) templates.value = await listTemplates();
-});
-async function applyTemplate(path: string) {
-  tplOpen.value = false;
-  if (!editor.isOpen) return;
-  try {
-    const raw = await api.readTextFile(path);
-    const text = applyTemplateVars(raw, title.value);
-    window.dispatchEvent(new CustomEvent("emd-insert-text", { detail: text }));
-  } catch (e) {
-    alert(`${t("ed.readTplFail")}: ${e}`);
+  if (v) {
+    const { listTemplates } = await import("../../lib/template");
+    templates.value = await listTemplates();
   }
+});
+function applyTemplate(path: string) {
+  tplOpen.value = false;
+  void import("../../lib/appHelpers").then((m) => m.editorApplyTemplate(path, title.value));
 }
 
 // ---- 引用笔记（搜索插入 [[ ]] 双链） ----
@@ -331,6 +477,7 @@ function addTag() {
 }
 async function quickAddTag(tag: string) {
   if (!editor.isOpen) return;
+  const { addTagToContent } = await import("../../lib/tags");
   editor.setContent(await addTagToContent(editor.content, tag));
   tagOpen.value = false;
 }
@@ -351,19 +498,12 @@ function startRename() {
 function cancelRename() {
   renaming.value = false;
 }
-async function confirmRename() {
+function confirmRename() {
   if (!renaming.value) return;
   const name = renameVal.value.trim();
   renaming.value = false;
   if (!name || name === title.value) return;
-  try {
-    const newPath = await api.renamePath(editor.activePath, name);
-    editor.renameSelf(newPath);
-    await vault.refreshParents(newPath);
-    await indexStore.rebuild();
-  } catch (e) {
-    alert(`${t("ed.renameFail")}: ${e}`);
-  }
+  void import("../../lib/appHelpers").then((m) => m.editorRenameCurrent(name));
 }
 
 const title = computed(() => {
@@ -377,22 +517,9 @@ const newFileDialog = ref(false);
 function openNewFileDialog() {
   newFileDialog.value = true;
 }
-async function confirmNewFile(name: string) {
+function confirmNewFile(name: string) {
   newFileDialog.value = false;
-  const clean = name.trim().replace(/^\/+|\/+$/g, "");
-  if (!clean) return;
-  try {
-    if (await api.pathExists(clean)) {
-      alert(`${t("fe.exists")}: ${clean}`);
-      return;
-    }
-    await api.writeTextFile(clean, "");
-    await vault.refreshParents(clean);
-    await editor.openNote(clean);
-    ui.view = "editor";
-  } catch (e) {
-    alert(String(e));
-  }
+  void import("../../lib/appHelpers").then((m) => m.editorCreateFileAtRoot(name));
 }
 
 const modes = computed(() => [
@@ -434,57 +561,17 @@ function runFormat(key: string) {
   window.dispatchEvent(new CustomEvent("emd-format", { detail: key }));
 }
 
-const menuItems = computed<DropItem[]>(() => {
-  const items: DropItem[] = [
-    { key: "aisum", label: t("ed.aiSum"), icon: "play" },
-    { key: "aiask", label: t("ed.aiAsk"), icon: "play" },
-  ];
-  if (isMdFile.value) {
-    items.push(
-      { key: "sep-ai", label: "", separator: true },
-      { key: "md", label: t("ed.expMd"), icon: "download", hint: t("ed.keepWiki") },
-      { key: "html", label: t("ed.expHtml"), icon: "download", hint: t("ed.singleFile") },
-      { key: "pdf", label: t("ed.expPdf"), icon: "download", hint: t("ed.printHint") },
-      { key: "sep-view", label: "", separator: true },
-      { key: "graph", label: t("ed.openGraph"), icon: "share-2", hint: "Ctrl+G" },
-    );
-  }
-  items.push({ key: "search", label: t("ed.searchAll"), icon: "search", hint: "Ctrl+Shift+F" });
-  return items;
+const menuItems = ref<DropItem[]>([]);
+watch(menuOpen, (v) => {
+  if (!v) return;
+  void import("../../lib/appHelpers").then((m) => {
+    menuItems.value = m.buildEditorMenuItems(editor.isOpen, isMdFile.value);
+  });
 });
 
-async function onMenuSelect(key: string) {
+function onMenuSelect(key: string) {
   menuOpen.value = false;
-  // AI 入口统一导向右侧 AI 面板（不再弹独立对话框）
-  if (key === "aisum") {
-    if (!editor.isOpen) return;
-    agentStore.openPanel();
-    void agentStore.run(
-      "请为当前打开的文件做要点总结（不超过 8 条），指出关键设计与潜在问题。",
-    );
-    return;
-  }
-  if (key === "aiask") {
-    agentStore.openPanel();
-    return;
-  }
-  if (["md", "html", "pdf"].includes(key)) {
-    if (editor.isDirty) await editor.save();
-    try {
-      if (key === "md") await exportMarkdown();
-      else if (key === "html") await exportHtml();
-      else await exportPdf();
-    } catch (e) {
-      alert(`${t("ed.exportFail")}: ${e}`);
-    }
-    return;
-  }
-  if (key === "graph") {
-    if (editor.isDirty) editor.save();
-    ui.view = "graph";
-  } else if (key === "search") {
-    ui.openSearch("content");
-  }
+  void import("../../lib/appHelpers").then((m) => m.execEditorMenuAction(key));
 }
 
 /** 分屏分隔条拖拽 */
@@ -541,18 +628,88 @@ async function onJump(target: { path?: string; anchor?: string; line?: number })
   overflow: hidden;
   flex-wrap: nowrap;
 }
+.ep-nav-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  padding-right: 4px;
+  border-right: 1px solid var(--background-modifier-border);
+}
+.ep-nav-btn {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-s);
+  color: var(--text-muted);
+  transition: background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
+}
+.ep-nav-btn:hover:not(:disabled) {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+.ep-nav-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+.ep-nav-btn:disabled {
+  opacity: 0.32;
+  cursor: default;
+}
+.ep-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  white-space: nowrap;
+}
+.ep-crumbs::-webkit-scrollbar {
+  display: none;
+}
+.ep-crumb-dir {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: var(--radius-s);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  flex-shrink: 0;
+  transition: background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
+}
+.ep-crumb-dir:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+.ep-crumb-dir:active {
+  transform: scale(0.96);
+}
+@media (hover: none) {
+  .ep-crumb-dir:active,
+  .ep-nav-btn:active {
+    transform: none;
+  }
+}
+.ep-crumb-sep {
+  color: var(--text-faint);
+  flex-shrink: 0;
+  opacity: 0.7;
+}
 .ep-title {
   display: flex;
   align-items: center;
-  gap: 7px;
-  flex: 0 1 auto;
+  gap: 6px;
+  flex: 0 0 auto;
   min-width: 0;
-  overflow: hidden;
   color: var(--text-muted);
   cursor: text;
   border-radius: var(--radius-s);
-  padding: 3px 4px;
-  margin-left: -4px;
+  padding: 3px 5px;
   transition: background var(--anim-fast);
   white-space: nowrap;
 }

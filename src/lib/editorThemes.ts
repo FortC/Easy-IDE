@@ -227,12 +227,23 @@ export const CODE_THEMES: CodeTheme[] = [
   },
 ];
 
-/** 「跟随界面」：深色界面用深邃黑，浅色界面用亮白清爽 */
+/** 查询某代码配色的明暗归属（"auto" 或未知返回 null） */
+export function codeThemeModeOf(pref: string): "dark" | "light" | null {
+  if (!pref || pref === "auto") return null;
+  return CODE_THEMES.find((th) => th.key === pref)?.mode ?? null;
+}
+
+/** 「跟随界面」：深色界面用深邃黑，浅色界面用亮白清爽；若固定配色与当前界面明暗相悖也自动跟随界面防黑白割裂 */
 export function resolveCodeTheme(pref: string, uiTheme: string): CodeTheme {
+  const targetMode = uiTheme === "light" ? "light" : "dark";
   if (!pref || pref === "auto") {
-    return CODE_THEMES.find((th) => th.key === (uiTheme === "light" ? "paper" : "deep")) ?? CODE_THEMES[0];
+    return CODE_THEMES.find((th) => th.key === (targetMode === "light" ? "paper" : "deep")) ?? CODE_THEMES[0];
   }
-  return CODE_THEMES.find((th) => th.key === pref) ?? CODE_THEMES[0];
+  const hit = CODE_THEMES.find((th) => th.key === pref);
+  if (!hit || hit.mode !== targetMode) {
+    return CODE_THEMES.find((th) => th.key === (targetMode === "light" ? "paper" : "deep")) ?? CODE_THEMES[0];
+  }
+  return hit;
 }
 
 /** 把主题色值写成 --code-* 变量挂到宿主元素（md 模式传 null 清除，回落 UI 令牌） */

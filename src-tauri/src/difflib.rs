@@ -98,7 +98,7 @@ pub fn unified_diff(old: &str, new: &str, path: &str) -> String {
     // 前置跳过的等行计数
     let mut pos = 0usize;
     for (hs, he) in hunks {
-        let lead = ctx.min(hs - 0);
+        let lead = ctx.min(hs);
         let from = hs - lead;
         // 跳过 from 之前的等行
         for _ in pos..from {
@@ -112,8 +112,7 @@ pub fn unified_diff(old: &str, new: &str, path: &str) -> String {
         let mut hunk_old_count = 0;
         let mut hunk_new_count = 0;
         let mut body = String::new();
-        for k in from..=to {
-            let (op, line) = &ops[k];
+        for (op, line) in ops.iter().take(to + 1).skip(from) {
             match op {
                 Op::Equal => {
                     body.push_str(&format!(" {}\n", line));

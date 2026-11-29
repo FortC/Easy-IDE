@@ -18,6 +18,8 @@ pub fn get_settings(app: AppHandle) -> AppSettings {
 #[tauri::command]
 pub fn save_settings(app: AppHandle, settings: AppSettings) -> Result<(), String> {
     crate::config::save_settings(&app, &settings);
+    // 设置保存后立即失效工具链环境缓存，使新配的 JDK / Maven / JVM 内存免重启生效
+    crate::toolchain::invalidate();
     Ok(())
 }
 
@@ -58,28 +60,46 @@ pub fn snippet_files(app: AppHandle) -> Vec<String> {
     out
 }
 
+/// 校验并归一 CSS 片段文件名（仅允许单段正常文件名，拒绝路径穿越与盘符前缀）
+fn validate_snippet_name(raw: &str, auto_ext: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains("..")
+    {
+        return Err("非法片段文件名".into());
+    }
+    let file = if trimmed.to_lowercase().ends_with(".css") {
+        trimmed.to_string()
+    } else if auto_ext {
+        format!("{}.css", trimmed)
+    } else {
+        return Err("非法片段文件名".into());
+    };
+    let mut comps = std::path::Path::new(&file).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(file),
+        _ => Err("非法片段文件名".into()),
+    }
+}
+
 /// 读取片段内容（仅限 snippets 目录内的 .css 文件名）
 #[tauri::command]
 pub fn read_snippet_file(app: AppHandle, name: String) -> Result<String, String> {
-    if name.contains('/') || name.contains('\\') || !name.to_lowercase().ends_with(".css") {
-        return Err("非法片段文件名".into());
-    }
-    let path = crate::config::snippets_dir(&app).join(&name);
+    let file = validate_snippet_name(&name, false)?;
+    let path = crate::config::snippets_dir(&app).join(&file);
     std::fs::read_to_string(&path).map_err(|e| format!("读取失败：{}", e))
 }
 
 /// 新建片段文件
 #[tauri::command]
 pub fn create_snippet_file(app: AppHandle, name: String) -> Result<(), String> {
-    if name.contains('/') || name.contains('\\') || name.trim().is_empty() {
-        return Err("非法片段文件名".into());
-    }
-    let file = if name.to_lowercase().ends_with(".css") {
-        name
-    } else {
-        format!("{}.css", name)
-    };
-    let path = crate::config::snippets_dir(&app).join(&file);
+    let file = validate_snippet_name(&name, true)?;
+    let dir = crate::config::snippets_dir(&app);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建片段目录失败：{}", e))?;
+    let path = dir.join(&file);
     if path.exists() {
         return Err("同名片段已存在".into());
     }
@@ -89,9 +109,7 @@ pub fn create_snippet_file(app: AppHandle, name: String) -> Result<(), String> {
 /// 删除片段文件
 #[tauri::command]
 pub fn delete_snippet_file(app: AppHandle, name: String) -> Result<(), String> {
-    if name.contains('/') || name.contains('\\') || !name.to_lowercase().ends_with(".css") {
-        return Err("非法片段文件名".into());
-    }
-    let path = crate::config::snippets_dir(&app).join(&name);
+    let file = validate_snippet_name(&name, false)?;
+    let path = crate::config::snippets_dir(&app).join(&file);
     std::fs::remove_file(&path).map_err(|e| format!("删除失败：{}", e))
 }

@@ -1,7 +1,7 @@
 <template>
   <transition name="emd-fade">
     <div v-if="ui.imagePreview" class="emd-modal-bg" @click.self="close">
-      <div class="iv-modal">
+      <div class="emd-modal iv-modal">
         <div class="iv-head">
           <Icon name="image" :size="13" />
           <span class="iv-title">{{ fileName }}</span>
@@ -18,7 +18,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onMounted, onUnmounted } from "vue";
 import Icon from "../common/Icon.vue";
 import { useUiStore } from "../../stores/ui";
 import { assetUrl } from "../../ipc/tauri";
@@ -32,6 +32,16 @@ const fileName = computed(() => ui.imagePreview.split("/").pop() || ui.imagePrev
 function close() {
   ui.imagePreview = "";
 }
+
+function onKey(e: KeyboardEvent) {
+  if (e.key === "Escape" && ui.imagePreview) {
+    e.stopPropagation();
+    close();
+  }
+}
+
+onMounted(() => window.addEventListener("keydown", onKey));
+onUnmounted(() => window.removeEventListener("keydown", onKey));
 </script>
 
 <style scoped>

@@ -124,7 +124,21 @@ export const useRecipeStore = defineStore("recipe", {
       const consoleStore = useConsoleStore();
       const started = Date.now();
       if (res.cmd_id != null) {
-        void consoleStore.attach(res.cmd_id, res.command).then(({ code }) => {
+        const { isLongLived } = await import("../lib/agentRunner");
+        const bg = action === "run" || action === "debug" || isLongLived(res.command);
+        const readyPattern = bg
+          ? "Started\\s+\\w+.*in\\s+[\\d.]+\\s*seconds|Started .* on port \\d+|listening on port \\d+|Local:\\s+http|ready in \\d+"
+          : undefined;
+        consoleStore.trackSpawned(res.cmd_id, res.command, {
+          action,
+          background: bg,
+          readyPattern,
+        });
+        if (bg) {
+          const { useHotReloadStore } = await import("./hotReload");
+          useHotReloadStore().watch(res.cmd_id, null, res.command);
+        }
+        void consoleStore.waitExit(res.cmd_id).then(({ code }) => {
           void api.recipeRecordUsage(action, st.variant, code, Date.now() - started);
           void this.refresh();
         });

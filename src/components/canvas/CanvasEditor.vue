@@ -202,20 +202,24 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import Icon from "../common/Icon.vue";
 import { api } from "../../ipc/tauri";
 import { useUiStore } from "../../stores/ui";
 import { useVaultStore } from "../../stores/vault";
+import { useEditorStore } from "../../stores/editor";
 import { useNotesIndexStore } from "../../stores/notesIndex";
 import { useSettingsStore } from "../../stores/settings";
-// CanvasEditor 本身已是懒加载组件，直接静态引入 markdown-it 渲染器即可
-// （渲染器已从 renderer.ts 拆出，不牵连首屏主包）
-import { renderMarkdown } from "../../lib/markdown/md-render";
 import { emdAssetUrl } from "../../lib/markdown/renderer";
 import { resolveTarget } from "../../lib/markdown/links";
 import { t, tf } from "../../i18n";
+
+let _mdRenderPromise: Promise<typeof import("../../lib/markdown/md-render")> | null = null;
+function loadMdRenderer() {
+  if (!_mdRenderPromise) _mdRenderPromise = import("../../lib/markdown/md-render");
+  return _mdRenderPromise;
+}
 
 // ---- Obsidian 兼容的 .canvas JSON 结构 ----
 interface CanvasNode {
@@ -242,6 +246,7 @@ interface CanvasEdge {
 
 const ui = useUiStore();
 const vault = useVaultStore();
+const editorStore = useEditorStore();
 const indexStore = useNotesIndexStore();
 const settings = useSettingsStore();
 
@@ -291,12 +296,18 @@ const pickResults = computed(() => {
 });
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
+/** 当前画布实例绑定的目标文件路径（切换画布时先向旧路径刷盘再加载新路径，杜绝跨画布串写覆盖） */
+let boundPath = "";
 /** 自己写盘后，忽略监听器回声的窗口期（防止拖拽/连线进行中被重载打断） */
 let suppressReloadUntil = 0;
 
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
 /** 立即写盘（卸载/切换视图前必须调用，避免防抖丢数据） */
-async function saveNow() {
-  if (!ui.canvasPath) return;
+async function saveNow(targetPath = boundPath || ui.canvasPath) {
+  if (!targetPath) return;
   const out = {
     nodes: data.nodes.map(({ id, type, file, text, x, y, width, height }) => {
       const o: Record<string, unknown> = { id, type, x, y, width, height };
@@ -308,9 +319,9 @@ async function saveNow() {
   };
   try {
     const json = JSON.stringify(out, null, 2);
-    await api.writeTextFile(ui.canvasPath, json);
+    await api.writeTextFile(targetPath, json);
     // 机会式回写：若是「临时文件打开」的画布，同步写回原始文件；非临时（无映射）返回 false 忽略
-    await api.saveTempBack(ui.canvasPath, json).catch(() => undefined);
+    await api.saveTempBack(targetPath, json).catch(() => undefined);
     suppressReloadUntil = Date.now() + 1500;
   } catch {
     /* 磁盘异常时静默，避免卸载路径报错 */
@@ -319,29 +330,66 @@ async function saveNow() {
 
 function scheduleSave() {
   if (saveTimer) clearTimeout(saveTimer);
+  const pathAtSchedule = boundPath || ui.canvasPath;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    void saveNow();
+    void saveNow(pathAtSchedule);
   }, 400);
+}
+
+function flushPendingEdits(targetPath = boundPath) {
+  if (textTimer) {
+    clearTimeout(textTimer);
+    textTimer = null;
+    if (targetPath) void saveNow(targetPath);
+  }
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    if (targetPath) void saveNow(targetPath);
+  }
+  for (const n of data.nodes) {
+    if (n._timer) {
+      clearTimeout(n._timer);
+      n._timer = undefined;
+      if (n.file && n._content !== undefined) {
+        const f = n.file;
+        const c = n._content;
+        void api.writeTextFile(f, c).then(() => editorStore.reloadDoc(f, c));
+      }
+    }
+  }
 }
 
 // ---------- 加载 / 保存 ----------
 onMounted(async () => {
-  await load();
+  boundPath = ui.canvasPath;
+  await load(boundPath);
   window.addEventListener("emd-canvas-changed", onExternalChange as EventListener);
   window.addEventListener("keydown", onEsc);
   fitView();
 });
 
+watch(
+  () => ui.canvasPath,
+  async (next, prev) => {
+    if (next === prev) return;
+    if (prev) flushPendingEdits(prev);
+    boundPath = next;
+    selectedNode.value = "";
+    selectedEdge.value = "";
+    editingNode.value = "";
+    await load(next);
+    fitView();
+  },
+);
+
 onUnmounted(() => {
   window.removeEventListener("emd-canvas-changed", onExternalChange as EventListener);
   window.removeEventListener("keydown", onEsc);
-  // 卸载前把防抖中的修改立即落盘
-  if (saveTimer) {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-    void saveNow();
-  }
+  window.removeEventListener("pointermove", onDragMove);
+  window.removeEventListener("pointerup", onDragUp);
+  flushPendingEdits(boundPath);
 });
 
 function onEsc(e: KeyboardEvent) {
@@ -354,10 +402,10 @@ function onEsc(e: KeyboardEvent) {
   }
 }
 
-async function load() {
-  if (!ui.canvasPath) return;
+async function load(path = ui.canvasPath) {
+  if (!path) return;
   try {
-    const raw = await api.readTextFile(ui.canvasPath);
+    const raw = await api.readTextFile(path);
     const obj = JSON.parse(raw) as { nodes?: CanvasNode[]; edges?: CanvasEdge[] };
     data.nodes = (obj.nodes || []).map((n) => ({ ...n }));
     data.edges = (obj.edges || []).map((e) => ({ ...e }));
@@ -371,15 +419,15 @@ async function load() {
 async function hydrateNote(n: CanvasNode) {
   if (!n.file) return;
   try {
-    const raw = await api.readTextFile(n.file);
+    const [raw, md] = await Promise.all([api.readTextFile(n.file), loadMdRenderer()]);
     n._content = raw;
-    n._html = renderMarkdown(raw, {
+    n._html = md.renderMarkdown(raw, {
       resolveNote: (t) => resolveTarget(t, indexStore.notes).path,
       attachmentsDir: settings.data.attachments_dir,
       sourcePath: n.file,
     });
   } catch {
-    n._html = `<div class="ce-missing">${t("cv.readFail2")}${n.file}</div>`;
+    n._html = `<div class="ce-missing">${escapeHtml(t("cv.readFail2") + n.file)}</div>`;
   }
 }
 
@@ -763,7 +811,7 @@ async function addImageCard() {
     });
     scheduleSave();
   } catch (e) {
-    alert(`${t("cv.imgFail")}: ${e}`);
+    ui.notify(`${t("cv.imgFail")}: ${e}`, "error");
   }
 }
 
@@ -787,13 +835,16 @@ function startNoteEdit(n: CanvasNode) {
 }
 
 function onNoteEdit(n: CanvasNode, v: string) {
-  // 双向绑定：卡片内编辑直接写回 md 文件（防抖）
+  // 双向绑定：卡片内编辑直接写回 md 文件（防抖）并同步已打开标签
   n._content = v;
   if (n._timer) clearTimeout(n._timer);
   n._timer = setTimeout(async () => {
+    n._timer = undefined;
     if (!n.file) return;
     await api.writeTextFile(n.file, v);
-    n._html = renderMarkdown(v, {
+    editorStore.reloadDoc(n.file, v);
+    const md = await loadMdRenderer();
+    n._html = md.renderMarkdown(v, {
       resolveNote: (t) => resolveTarget(t, indexStore.notes).path,
       attachmentsDir: settings.data.attachments_dir,
       sourcePath: n.file,

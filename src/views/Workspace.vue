@@ -9,12 +9,11 @@
         <div v-if="ui.leftVisible" class="ws-left" :style="{ width: leftW + 'px' }">
           <transition name="emd-pane" mode="out-in">
             <FileExplorer v-if="ui.leftTab === 'code'" />
-            <NoteListPanel v-else-if="ui.leftTab === 'notes'" />
-            <JotPanel v-else-if="ui.leftTab === 'jots'" />
-            <TagPanel v-else-if="ui.leftTab === 'tags'" />
+            <component :is="asyncNotes" v-else-if="ui.leftTab === 'notes'" />
+            <component :is="asyncJots" v-else-if="ui.leftTab === 'jots'" />
+            <component :is="asyncTags" v-else-if="ui.leftTab === 'tags'" />
             <component :is="asyncDocs" v-else-if="ui.leftTab === 'docs'" />
             <component :is="asyncVcs" v-else-if="ui.leftTab === 'vcs'" />
-            <component :is="asyncMaven" v-else-if="ui.leftTab === 'maven'" />
           </transition>
           <div
             class="ws-resizer"
@@ -43,7 +42,15 @@
             <component :is="asyncJot" v-else-if="ui.view === 'jot'" />
           </div>
         </transition>
-        <ConsolePanel />
+        <component :is="asyncConsole" v-if="consoleMounted" />
+        <div v-else class="ws-cs-stub">
+          <button class="ws-cs-tab" @click="openConsole('output')">{{ t("cs.tabOutput") }}</button>
+          <button class="ws-cs-tab" @click="openConsole('terminal')">{{ t("cs.tabTerminal") }}</button>
+          <button v-if="ui.showProblemTab" class="ws-cs-tab" @click="openConsole('problems')">{{ t("cs.tabProblems") }}</button>
+          <button class="ws-cs-up" :title="t('cs.show')" @click="openConsole(ui.consoleTab)">
+            <Icon name="chevron-up" :size="13" />
+          </button>
+        </div>
 
         <!-- 右侧栏收起后的展开手柄 -->
         <!-- top 走 CSS 变量，不再硬编码 56px：RunBar 高度变化时无需同步改两处 -->
@@ -70,6 +77,7 @@
             <BaseTabs
               :model-value="ui.rightTab"
               :items="rightTabs"
+              size="sm"
               aria-label="右侧面板"
               @update:model-value="onRightTab($event)"
             />
@@ -80,7 +88,8 @@
           <div class="ws-right-body">
             <transition name="emd-pane" mode="out-in">
               <AgentPanel v-if="ui.rightTab === 'ai'" />
-              <OutlinePanel v-else-if="ui.rightTab === 'outline'" />
+              <component :is="asyncMaven" v-else-if="ui.rightTab === 'maven'" />
+              <component :is="asyncOutline" v-else-if="ui.rightTab === 'outline'" />
               <!-- 开发语境专属 -->
               <component :is="asyncRefs" v-else-if="ui.rightTab === 'refs'" />
               <component :is="asyncMemory" v-else-if="ui.rightTab === 'memory'" />
@@ -105,37 +114,40 @@
     </div>
     <StatusBar />
 
-    <ToastBar />
-    <!-- 四个「按需唤起」的低频面板改懒加载：静态引入会把它们的样式与代码
-         全部塞进首屏，是 PF0 首屏 CSS 超标的主要来源。组件内部各自用 store 控制显隐。 -->
-    <component :is="asyncIncremental" />
-    <component :is="asyncSearch" />
-    <component :is="asyncSettings" />
-    <NewNoteDialog />
-    <ImageViewer />
-    <component :is="asyncRecipe" />
+    <component :is="asyncToast" v-if="toastMounted" />
+    <!-- 按需唤起的低频弹窗：外层挂 v-if，避免冷启动时立即触发所有 defineAsyncComponent 的网络/解析请求与挂起骨架 -->
+    <component :is="asyncIncremental" v-if="ui.pkgOpen" />
+    <component :is="asyncSearch" v-if="ui.searchOpen" />
+    <component :is="asyncRecent" v-if="ui.recentOpen" />
+    <component :is="asyncStructure" v-if="ui.structureOpen" />
+    <component :is="asyncBookmarks" v-if="ui.bookmarksOpen" />
+    <component :is="asyncSettings" v-if="ui.settingsOpen" />
+    <component :is="asyncNewNote" v-if="ui.newNoteOpen" />
+    <ImageViewer v-if="ui.imagePreview" />
+    <component :is="asyncRecipe" v-if="recipeStore.proposal || recipeStore.pendingConfirm" />
+    <component :is="asyncRunConfig" v-if="runConfigStore.dialogOpen" />
+    <component :is="asyncAiOnboard" v-if="aiOnboardOpen" @close="closeAiOnboard" />
+    <component :is="asyncDialog" v-if="ui.dialog" />
+    <component :is="asyncReport" v-if="ui.reportModal" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, defineComponent, h, ref, watch } from "vue";
+import { computed, defineAsyncComponent, defineComponent, h, onMounted, onUnmounted, ref, watch } from "vue";
 import TitleBar from "../components/common/TitleBar.vue";
 import ActivityBar from "../components/common/ActivityBar.vue";
 import StatusBar from "../components/common/StatusBar.vue";
-import ToastBar from "../components/common/ToastBar.vue";
-import NewNoteDialog from "../components/common/NewNoteDialog.vue";
 import Icon from "../components/common/Icon.vue";
 import BaseTabs from "../components/common/BaseTabs.vue";
 import FileExplorer from "../components/sidebar/FileExplorer.vue";
-import NoteListPanel from "../components/sidebar/NoteListPanel.vue";
-import TagPanel from "../components/sidebar/TagPanel.vue";
 import EditorPane from "../components/editor/EditorPane.vue";
-import OutlinePanel from "../components/panels/OutlinePanel.vue";
-import JotPanel from "../components/sidebar/JotPanel.vue";
 import RunBar from "../components/agent/RunBar.vue";
 import AgentPanel from "../components/agent/AgentPanel.vue";
-import ConsolePanel from "../components/console/ConsolePanel.vue";
 import { useUiStore } from "../stores/ui";
+import { useRecipeStore } from "../stores/recipe";
+import { useRunConfigStore } from "../stores/runConfigs";
+import { useConsoleStore } from "../stores/console";
+import { useSettingsStore } from "../stores/settings";
 import { t } from "../i18n";
 
 // 首屏只加载：编辑区 + 文件树 + AI 面板 + 大纲 + 底部控制台。
@@ -150,9 +162,13 @@ const asyncLoading = defineComponent({
     ]),
 });
 
+const asyncNotes = defineAsyncComponent({ loader: () => import("../components/sidebar/NoteListPanel.vue"), loadingComponent: asyncLoading });
+const asyncJots = defineAsyncComponent({ loader: () => import("../components/sidebar/JotPanel.vue"), loadingComponent: asyncLoading });
+const asyncTags = defineAsyncComponent({ loader: () => import("../components/sidebar/TagPanel.vue"), loadingComponent: asyncLoading });
 const asyncDocs = defineAsyncComponent({ loader: () => import("../components/docs/DocsPanel.vue"), loadingComponent: asyncLoading });
 const asyncVcs = defineAsyncComponent({ loader: () => import("../components/vcs/VcsPanel.vue"), loadingComponent: asyncLoading });
 const asyncMaven = defineAsyncComponent({ loader: () => import("../components/maven/MavenPanel.vue"), loadingComponent: asyncLoading });
+const asyncOutline = defineAsyncComponent({ loader: () => import("../components/panels/OutlinePanel.vue"), loadingComponent: asyncLoading });
 const asyncRefs = defineAsyncComponent({ loader: () => import("../components/panels/RefsPanel.vue"), loadingComponent: asyncLoading });
 const asyncMemory = defineAsyncComponent({ loader: () => import("../components/panels/AiMemoryPanel.vue"), loadingComponent: asyncLoading });
 // BacklinksPanel / PropertiesPanel 是笔记语境专属（md 双向链接 / frontmatter），
@@ -169,10 +185,124 @@ const ImageViewer = defineAsyncComponent({ loader: () => import("../components/e
 // 首屏瘦身的四个懒加载面板（PF0）：设置 / 搜索 / 增量包 / 配方卡片
 const asyncSettings = defineAsyncComponent({ loader: () => import("../components/settings/SettingsDialog.vue"), loadingComponent: asyncLoading });
 const asyncSearch = defineAsyncComponent({ loader: () => import("../components/search/SearchPalette.vue"), loadingComponent: asyncLoading });
+const asyncRecent = defineAsyncComponent({ loader: () => import("../components/search/RecentFilesDialog.vue"), loadingComponent: asyncLoading });
+const asyncStructure = defineAsyncComponent({ loader: () => import("../components/search/FileStructureDialog.vue"), loadingComponent: asyncLoading });
+const asyncBookmarks = defineAsyncComponent({ loader: () => import("../components/search/BookmarksDialog.vue"), loadingComponent: asyncLoading });
 const asyncIncremental = defineAsyncComponent({ loader: () => import("../components/pkg/IncrementalDialog.vue"), loadingComponent: asyncLoading });
 const asyncRecipe = defineAsyncComponent({ loader: () => import("../components/recipes/RecipeCard.vue"), loadingComponent: asyncLoading });
+const asyncRunConfig = defineAsyncComponent({ loader: () => import("../components/agent/RunConfigDialog.vue"), loadingComponent: asyncLoading });
+const asyncNewNote = defineAsyncComponent({ loader: () => import("../components/common/NewNoteDialog.vue") });
+const asyncAiOnboard = defineAsyncComponent({ loader: () => import("../components/common/AiOnboardingDialog.vue") });
+const asyncDialog = defineAsyncComponent({ loader: () => import("../components/common/AppDialog.vue") });
+const asyncReport = defineAsyncComponent({ loader: () => import("../components/common/OperationReportDialog.vue") });
+const asyncToast = defineAsyncComponent({ loader: () => import("../components/common/ToastBar.vue") });
+// 底部控制台默认折叠（28px 条），首次展开/有命令输出/启动终端时再挂载完整 ConsolePanel，显著压缩首屏 JS/CSS
+const asyncConsole = defineAsyncComponent({ loader: () => import("../components/console/ConsolePanel.vue") });
 
 const ui = useUiStore();
+const recipeStore = useRecipeStore();
+const runConfigStore = useRunConfigStore();
+const consoleStore = useConsoleStore();
+const settings = useSettingsStore();
+const consoleMounted = ref(false);
+const toastMounted = ref(false);
+watch(() => ui.toasts.length, (n) => {
+  if (n) toastMounted.value = true;
+});
+
+// 启动引导：检测到既未填 AI API Key 也未启用本地模型，且用户未选「不再提示」时温和提醒一次
+const AI_ONBOARD_KEY = "easyide-ai-onboard-dismissed";
+const aiOnboardOpen = ref(false);
+let aiOnboardChecked = false;
+let aiOnboardTimer: ReturnType<typeof setTimeout> | null = null;
+
+function closeAiOnboard(neverAgain: boolean) {
+  aiOnboardOpen.value = false;
+  if (neverAgain) {
+    try {
+      localStorage.setItem(AI_ONBOARD_KEY, "1");
+    } catch {
+      /* 忽略 */
+    }
+  }
+}
+
+function openConsole(tab: "output" | "terminal" | "problems") {
+  ui.consoleTab = tab;
+  ui.consoleVisible = true;
+  consoleMounted.value = true;
+}
+
+watch(
+  () => ui.consoleVisible || consoleStore.runs.length > 0,
+  (need) => {
+    if (need) consoleMounted.value = true;
+  },
+  { immediate: true },
+);
+
+function onGlobalTermRun(e: Event) {
+  if (consoleMounted.value) return;
+  const cmd = (e as CustomEvent<string>).detail;
+  if (typeof cmd === "string" && cmd.trim()) {
+    ui.pendingTerminalCmd = cmd.trim();
+    openConsole("terminal");
+  }
+}
+
+function scheduleAiOnboardCheck() {
+  if (aiOnboardChecked || !settings.loaded) return;
+  aiOnboardChecked = true;
+  aiOnboardTimer = setTimeout(() => {
+    aiOnboardTimer = null;
+    const dismissed = (() => {
+      try {
+        return localStorage.getItem(AI_ONBOARD_KEY) === "1";
+      } catch {
+        return false;
+      }
+    })();
+    const hasAi = settings.data.local_llm_enabled || !!settings.data.ai_api_key.trim();
+    if (!dismissed && !hasAi && !ui.settingsOpen) {
+      aiOnboardOpen.value = true;
+    }
+  }, 650);
+}
+
+watch(
+  () => settings.loaded,
+  (ok) => {
+    if (ok) scheduleAiOnboardCheck();
+  },
+  { immediate: true },
+);
+
+let cleanupDrag: (() => void) | null = null;
+
+function clampWidthsToViewport() {
+  const vw = window.innerWidth;
+  if (!vw) return;
+  const maxSideTotal = Math.max(440, vw - 48 - 360);
+  const sum = (ui.leftVisible ? leftW.value : 0) + (ui.rightVisible ? rightW.value : 0);
+  if (sum > maxSideTotal && ui.leftVisible && ui.rightVisible) {
+    const ratio = maxSideTotal / sum;
+    leftW.value = Math.max(200, Math.floor(leftW.value * ratio));
+    rightW.value = Math.max(220, Math.floor(rightW.value * ratio));
+  }
+}
+
+onMounted(() => {
+  window.addEventListener("emd-terminal-run", onGlobalTermRun);
+  window.addEventListener("resize", clampWidthsToViewport);
+  clampWidthsToViewport();
+  scheduleAiOnboardCheck();
+});
+onUnmounted(() => {
+  if (aiOnboardTimer) clearTimeout(aiOnboardTimer);
+  cleanupDrag?.();
+  window.removeEventListener("emd-terminal-run", onGlobalTermRun);
+  window.removeEventListener("resize", clampWidthsToViewport);
+});
 
 /** 右栏页签（集合由语境派生，见 stores/ui.ts 的 rightTabs getter） */
 const rightTabs = computed(() => ui.rightTabs);
@@ -228,7 +358,9 @@ function startDrag(which: "left" | "right", ev: MouseEvent) {
     window.removeEventListener("mousemove", onMove);
     window.removeEventListener("mouseup", onUp);
     document.body.classList.remove("is-resizing", "is-col-resizing");
+    cleanupDrag = null;
   };
+  cleanupDrag = onUp;
   document.body.classList.add("is-resizing", "is-col-resizing");
   window.addEventListener("mousemove", onMove);
   window.addEventListener("mouseup", onUp);
@@ -242,13 +374,13 @@ function resetWidth(which: "left" | "right") {
   else rightW.value = DEFAULT_W.right;
 }
 
-/** 键盘调节栏宽：←/→ 每步 10px，Home 复位。方向与拖拽一致（左栏往左变宽） */
+/** 键盘调节栏宽：←/→ 每步 10px，Home 复位。方向与拖拽一致（左栏往右变宽、右栏往左变宽） */
 function onResizerKey(which: "left" | "right", e: KeyboardEvent) {
   const step = e.shiftKey ? 40 : 10;
   const cur = which === "left" ? leftW.value : rightW.value;
   let next = cur;
-  if (e.key === "ArrowLeft") next = cur + (which === "left" ? step : -step);
-  else if (e.key === "ArrowRight") next = cur - (which === "left" ? step : -step);
+  if (e.key === "ArrowLeft") next = cur + (which === "left" ? -step : step);
+  else if (e.key === "ArrowRight") next = cur + (which === "left" ? step : -step);
   else if (e.key === "Home") next = DEFAULT_W[which];
   else return;
   e.preventDefault();
@@ -306,6 +438,49 @@ function onResizerKey(which: "left" | "right", e: KeyboardEvent) {
   min-width: 0;
   width: 100%;
 }
+.ws-cs-stub {
+  height: 28px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 8px;
+  background: var(--background-secondary);
+  border-top: 1px solid var(--background-modifier-border);
+}
+.ws-cs-tab {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-s);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  transition: background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
+}
+.ws-cs-tab:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+.ws-cs-tab:active {
+  transform: scale(0.96);
+}
+.ws-cs-up {
+  margin-left: auto;
+  width: 24px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-s);
+  color: var(--text-muted);
+  transition: background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
+}
+.ws-cs-up:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+.ws-cs-up:active {
+  transform: scale(0.92);
+}
 .ws-right {
   position: relative;
   background: var(--background-secondary);
@@ -318,10 +493,20 @@ function onResizerKey(which: "left" | "right", e: KeyboardEvent) {
 .ws-right-tabs {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1);
   border-bottom: 1px solid var(--background-modifier-border);
-  padding: 0 4px;
+  padding: 2px 4px;
   flex-shrink: 0;
+  min-width: 0;
+}
+.ws-right-tabs :deep(.emd-tabs) {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.ws-right-tabs :deep(.emd-tabs::-webkit-scrollbar) {
+  display: none;
 }
 /* 页签本体已由 BaseTabs 提供（含选中态与按压反馈），此处只管容器与折叠钮 */
 .rt-collapse {
@@ -353,6 +538,7 @@ function onResizerKey(which: "left" | "right", e: KeyboardEvent) {
   flex: 1;
   min-height: 0;
   overflow: hidden;
+  contain: layout style;
 }
 .ws-resizer {
   position: absolute;
@@ -385,11 +571,21 @@ function onResizerKey(which: "left" | "right", e: KeyboardEvent) {
   color: var(--text-muted);
   /* 压在 RunBar(z-index:2) 之下，二者不再互相遮挡 */
   z-index: 1;
-  transition: background var(--anim-fast), color var(--anim-fast);
+  transition: background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
 }
 .ws-right-expand:hover {
   background: var(--background-modifier-hover);
   color: var(--text-normal);
+}
+.ws-right-expand:active {
+  transform: scale(0.96);
+}
+@media (hover: none) {
+  .ws-cs-tab:active,
+  .ws-cs-up:active,
+  .ws-right-expand:active {
+    transform: none;
+  }
 }
 .ws-expand-text {
   writing-mode: vertical-rl;

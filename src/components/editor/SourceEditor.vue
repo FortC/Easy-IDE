@@ -1,6 +1,6 @@
 <template>
   <div ref="wrapEl" class="se-wrap">
-    <div ref="host" class="cm-host" :class="{ 'is-code': !isMd }" />
+    <div ref="host" class="cm-host" :class="{ 'is-code': !isMd }" @contextmenu="onCodeContextMenu" />
     <!-- 选中文本时浮动的 AI 入口 -->
     <button
       v-show="aiBtn.visible"
@@ -13,7 +13,7 @@
       AI
     </button>
 
-    <!-- Alt+点击同名多命中时的定义选择器 -->
+    <!-- Alt/Ctrl+点击同名多命中时的定义选择器 -->
     <div
       v-if="pick.open"
       class="gd-pick"
@@ -22,13 +22,15 @@
     >
       <div class="gd-pick-hd">
         <span class="gd-pick-word">{{ pick.word }}</span>
-        <span class="gd-pick-path">{{ pick.list.length }}</span>
+        <span class="gd-pick-path">{{ pick.list.length }} 处定义</span>
       </div>
       <button
-        v-for="it in pick.list"
-        :key="it.path + ':' + it.line"
+        v-for="(it, i) in pick.list"
+        :key="it.path + ':' + it.line + ':' + it.name"
         class="gd-pick-row"
+        :class="{ 'is-active': i === pick.idx }"
         :title="it.path + ':' + it.line"
+        @mousemove="pick.idx = i"
         @click="gotoTarget(it)"
       >
         <span class="gd-pick-kind">{{ kindTag(it.kind) }}</span>
@@ -44,24 +46,42 @@
     <Transition name="emd-fade">
       <div v-if="flash.on" class="gd-flash">{{ flash.msg }}</div>
     </Transition>
+
+    <!-- 仿 IDEA 代码编辑器右键上下文菜单（按需填充，替代原生浏览器菜单） -->
+    <DropdownMenu
+      :open="ctxMenu.open"
+      :x="ctxMenu.x"
+      :y="ctxMenu.y"
+      :items="ctxMenu.items"
+      @select="onCtxSelect"
+      @close="ctxMenu.open = false"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
 import { onMounted, onUnmounted, reactive, ref, watch, computed } from "vue";
-import { EditorState, RangeSetBuilder, Compartment, StateEffect, StateField, type Extension } from "@codemirror/state";
+import { EditorState, Compartment, StateEffect, StateField, type Extension } from "@codemirror/state";
 import {
   EditorView,
   Decoration,
   type DecorationSet,
-  ViewPlugin,
   keymap,
   lineNumbers,
   highlightActiveLine,
+  highlightActiveLineGutter,
 } from "@codemirror/view";
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { markdown } from "@codemirror/lang-markdown";
-import { autocompletion, closeBrackets, type CompletionContext, type CompletionResult } from "@codemirror/autocomplete";
+import { defaultKeymap, history, historyKeymap, indentLess, indentMore } from "@codemirror/commands";
+import {
+  acceptCompletion,
+  autocompletion,
+  closeBrackets,
+  closeBracketsKeymap,
+  completionStatus,
+  nextSnippetField,
+  prevSnippetField,
+  type CompletionContext,
+} from "@codemirror/autocomplete";
 import {
   syntaxHighlighting,
   defaultHighlightStyle,
@@ -71,24 +91,22 @@ import {
   indentOnInput,
   indentUnit,
 } from "@codemirror/language";
-import { api } from "../../ipc/tauri";
 import { useEditorStore } from "../../stores/editor";
-import { useNotesIndexStore } from "../../stores/notesIndex";
 import { useAgentStore } from "../../stores/agent";
 import { useSettingsStore } from "../../stores/settings";
+import { useVaultStore } from "../../stores/vault";
+import DropdownMenu, { type DropItem } from "../common/DropdownMenu.vue";
 import { codeLangOf, isMarkdown } from "../../lib/filetypes";
-import { applyCodeThemeVars, codeThemeExtensions, resolveCodeTheme } from "../../lib/editorThemes";
 import { t, tf } from "../../i18n";
-import { resolveDefinition, wordAtPos, type GotoTarget } from "../../lib/gotoDef";
-import { suggestSymbols } from "../../lib/localSuggest";
+import type { GotoTarget } from "../../lib/gotoDef";
 import type { SymbolHit } from "../../types";
 
 const host = ref<HTMLElement>();
 const wrapEl = ref<HTMLElement>();
 const editor = useEditorStore();
-const indexStore = useNotesIndexStore();
 const agentStore = useAgentStore();
 const settings = useSettingsStore();
+const vault = useVaultStore();
 let view: EditorView | null = null;
 /** 选区同步函数的转发引用（makeState 的 updateListener 需要提前访问） */
 let syncSelectionRef: (() => void) | null = null;
@@ -99,9 +117,183 @@ const isMd = computed(() => isMarkdown(editor.activePath));
 
 /** 语言扩展舱：代码文件的语言包按需异步加载后注入 */
 const langComp = new Compartment();
+/** 代码配色主题舱：按需懒加载 editorThemes，移出首屏主包 */
+const themeComp = new Compartment();
+/** .properties Unicode (\uXXXX → 可读中文) 视图层解码舱 */
+const propsUnicodeComp = new Compartment();
+/** Markdown 专属扩展舱（双向链接/标签高亮、智能续行、图片粘贴，按需懒加载） */
+const mdExtComp = new Compartment();
+/** 人工改代码时的 AI 行内预测舱（按需懒加载，零首屏占用） */
+const predictComp = new Compartment();
+/** IDEA 常用编辑器快捷键舱（按需懒加载，含查找/替换/复制行/删行/跳定义/查引用等） */
+const ideaKeymapComp = new Compartment();
+/** 行级 VCS 差异高亮与提交追溯槽（按需懒加载，零首屏占用） */
+const vcsComp = new Compartment();
+/** 行书签槽与书签行微高亮（按需懒加载，零首屏占用） */
+const bmComp = new Compartment();
+let blameEnabled = false;
 
-// ---------- 选中浮动 AI 按钮 ----------
+/** 代码编辑器右键菜单状态 */
+const ctxMenu = reactive<{
+  open: boolean;
+  x: number;
+  y: number;
+  items: DropItem[];
+  pos: number;
+  word: string;
+  lineNo: number;
+}>({ open: false, x: 0, y: 0, items: [], pos: 0, word: "", lineNo: 1 });
+
+async function onCodeContextMenu(e: MouseEvent) {
+  if (isMd.value || !view || !editor.activePath) return;
+  e.preventDefault();
+  closePick();
+  const pos = view.posAtCoords({ x: e.clientX, y: e.clientY }) ?? view.state.selection.main.head;
+  const line = view.state.doc.lineAt(Math.min(pos, view.state.doc.length));
+  const word = wordAtPos(line.text, pos - line.from);
+  const sel = view.state.selection.main;
+  const [ctxMod, bmMod] = await Promise.all([
+    import("../../lib/editorContextMenu"),
+    import("../../lib/bookmarks"),
+  ]);
+  const isBookmarked = bmMod
+    .bookmarksForFile(editor.activePath)
+    .some((b) => b.line === line.number);
+  ctxMenu.pos = pos;
+  ctxMenu.word = word;
+  ctxMenu.lineNo = line.number;
+  ctxMenu.x = e.clientX;
+  ctxMenu.y = e.clientY;
+  ctxMenu.items = ctxMod.buildEditorContextItems({
+    path: editor.activePath,
+    lineNo: line.number,
+    word,
+    hasSelection: !sel.empty,
+    hasVcs: vault.vcsKind !== "none",
+    isBookmarked,
+  });
+  ctxMenu.open = true;
+}
+
+async function onCtxSelect(key: string) {
+  ctxMenu.open = false;
+  if (!view) return;
+  const v = view;
+  const { execEditorContextAction } = await import("../../lib/editorContextMenu");
+  await execEditorContextAction(
+    key,
+    v,
+    {
+      path: editor.activePath,
+      lineNo: ctxMenu.lineNo,
+      word: ctxMenu.word,
+      hasSelection: !v.state.selection.main.empty,
+      hasVcs: vault.vcsKind !== "none",
+      isBookmarked: false,
+    },
+    {
+      gotoDef: () => {
+        if (ctxMenu.word) void doGoto(ctxMenu.word, ctxMenu.pos, v);
+      },
+      findUsages: () => {
+        if (ctxMenu.word) {
+          void import("../../stores/ui").then(({ useUiStore }) => {
+            const ui = useUiStore();
+            ui.rightVisible = true;
+            ui.setRightTab("refs");
+            setTimeout(() => {
+              window.dispatchEvent(new CustomEvent("emd-find-usages", { detail: ctxMenu.word }));
+            }, 60);
+          });
+        } else {
+          findUsagesAtCursor(v);
+        }
+      },
+      reformat: () => {
+        void import("../../lib/ideaKeymap").then((m) => m.reformatIndent(v));
+      },
+    },
+  );
+}
+
+/** 绑定当前 EditorView 实例对应的文件路径与延迟同步计时器（切标签/保存/卸载前 0ms 强制刷写） */
+let boundDocPath = "";
+let docSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let docPendingFlush = false;
+
+function flushDocNow() {
+  if (docSyncTimer) {
+    clearTimeout(docSyncTimer);
+    docSyncTimer = null;
+  }
+  if (!docPendingFlush || !view || !boundDocPath) return;
+  docPendingFlush = false;
+  syncing = true;
+  editor.setContent(view.state.doc.toString(), boundDocPath);
+  syncing = false;
+}
+
+function scheduleDocSync() {
+  const target = boundDocPath || editor.activePath;
+  if (!target) return;
+  docPendingFlush = true;
+  editor.markLiveDirty(target);
+  if (docSyncTimer) clearTimeout(docSyncTimer);
+  const delay = isMd.value && editor.mode !== "source" ? 100 : 200;
+  docSyncTimer = setTimeout(() => {
+    docSyncTimer = null;
+    flushDocNow();
+  }, delay);
+}
+
+// ---- .properties 文件 \uXXXX 视图层实时可读中文解码（按需懒加载，减轻首屏包体） ----
+let propsUnicodeReq = 0;
+function syncPropsUnicode() {
+  const token = ++propsUnicodeReq;
+  const need = /\.properties$/i.test(editor.activePath) && editor.decodePropsUnicode;
+  if (!need) {
+    view?.dispatch({ effects: propsUnicodeComp.reconfigure([]) });
+    return;
+  }
+  void import("../../lib/propsUnicode").then((m) => {
+    if (token !== propsUnicodeReq || !view) return;
+    if (/\.properties$/i.test(editor.activePath) && editor.decodePropsUnicode) {
+      view.dispatch({ effects: propsUnicodeComp.reconfigure([m.propsUnicodePlugin]) });
+    }
+  });
+}
+
+let mdExtReq = 0;
+function syncMdExtensions() {
+  const token = ++mdExtReq;
+  if (!isMd.value) {
+    view?.dispatch({ effects: mdExtComp.reconfigure([]) });
+    return;
+  }
+  void import("../../lib/markdown/mdEditorExt").then((m) => {
+    if (token !== mdExtReq || !view || !isMd.value) return;
+    view.dispatch({ effects: mdExtComp.reconfigure(m.createMdEditorExtensions()) });
+  });
+}
+
+// ---------- 选中浮动 AI 按钮与光标状态（rAF 合并，避免每次按键触发同步 layout reflow） ----------
 const aiBtn = reactive({ visible: false, x: 0, y: 0, text: "" });
+let selRaf = 0;
+
+function scheduleSelectionSync() {
+  if (selRaf) return;
+  selRaf = requestAnimationFrame(() => {
+    selRaf = 0;
+    const v = view;
+    if (v) {
+      const sel = v.state.selection.main;
+      const line = v.state.doc.lineAt(sel.head);
+      editor.setCursor(line.number, sel.head - line.from + 1, sel.empty ? 0 : Math.abs(sel.to - sel.from));
+    }
+    syncSelectionRef?.();
+    updateAiButton();
+  });
+}
 
 function updateAiButton() {
   const v = view;
@@ -130,35 +322,13 @@ function askAi() {
   agentStore.openPanel();
 }
 
-// ---------- 格式动作（由头部工具栏通过事件触发） ----------
+// ---------- 格式动作（按需懒加载 mdFormat.ts，移出首屏 JS） ----------
 function runAction(key: string) {
   const v = view;
   if (!v) return;
-  const map: Record<string, () => void> = {
-    h1: () => toggleHeading(v, 1),
-    h2: () => toggleHeading(v, 2),
-    h3: () => toggleHeading(v, 3),
-    bold: () => wrapSel(v, "**"),
-    italic: () => wrapSel(v, "*"),
-    strike: () => wrapSel(v, "~~"),
-    icode: () => wrapSel(v, "`"),
-    mark: () => wrapSel(v, "==", "==", t("se.phMark")),
-    link: () => insertLink(v, false),
-    wikilink: () => wrapSel(v, "[[", "]]", t("se.phNote")),
-    image: () => insertLink(v, true),
-    ul: () => toggleLinePrefix(v, "- "),
-    ol: () => toggleLinePrefix(v, "1. "),
-    task: () => toggleLinePrefix(v, "- [ ] "),
-    quote: () => toggleLinePrefix(v, "> "),
-    table: () => insertBlock(v, t("se.table")),
-    hr: () => insertBlock(v, "---"),
-    taskdone: () => toggleTaskDone(v),
-    indent: () => indentLines(v, 1),
-    outdent: () => indentLines(v, -1),
-    clearfmt: () => clearFormat(v),
-  };
-  map[key]?.();
-  v.focus();
+  void import("../../lib/markdown/mdFormat").then((m) => {
+    if (view === v) m.runMdFormatAction(v, key);
+  });
 }
 
 function onFormatEvent(e: Event) {
@@ -194,358 +364,195 @@ function onReplaceSelection(e: Event) {
   v.focus();
 }
 
-/** 任务行勾选切换：- [ ] ↔ - [x] */
-function toggleTaskDone(v: EditorView) {
-  const { state } = v;
-  const sel = state.selection.main;
-  const first = state.doc.lineAt(sel.from).number;
-  const last = state.doc.lineAt(sel.to).number;
-  const changes: { from: number; to?: number; insert: string }[] = [];
-  const re = /^(\s*(?:[-*+]|\d+\.)\s+\[)( |x|X)(\])/;
-  for (let n = first; n <= last; n++) {
-    const line = state.doc.line(n);
-    const m = re.exec(line.text);
-    if (m) {
-      const from = line.from + m[1].length;
-      changes.push({ from, to: from + 1, insert: m[2] === " " ? "x" : " " });
-    }
-  }
-  if (changes.length === 0) {
-    // 没有任务标记则把当前行变成已勾选任务
-    changes.push({ from: state.doc.line(first).from, insert: "- [x] " });
-  }
-  v.dispatch({ changes });
-}
-
-/** 缩进 / 减少 缩进（2 空格） */
-function indentLines(v: EditorView, dir: 1 | -1) {
-  const { state } = v;
-  const sel = state.selection.main;
-  const first = state.doc.lineAt(sel.from).number;
-  const last = state.doc.lineAt(sel.to).number;
-  const changes: { from: number; to?: number; insert: string }[] = [];
-  for (let n = first; n <= last; n++) {
-    const line = state.doc.line(n);
-    if (dir === 1) {
-      changes.push({ from: line.from, insert: "  " });
-    } else if (line.text.startsWith("  ")) {
-      changes.push({ from: line.from, to: line.from + 2, insert: "" });
-    } else if (line.text.startsWith(" ") || line.text.startsWith("\t")) {
-      changes.push({ from: line.from, to: line.from + 1, insert: "" });
-    }
-  }
-  v.dispatch({ changes });
-}
-
-/** 清除选区内常见 markdown 标记 */
-function clearFormat(v: EditorView) {
-  const { state } = v;
-  const sel = state.selection.main;
-  let text = state.sliceDoc(sel.from, sel.to);
-  text = text
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/\*([^*]+)\*/g, "$1")
-    .replace(/~~([^~]+)~~/g, "$1")
-    .replace(/==([^=]+)==/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/^#{1,6}\s+/gm, "")
-    .replace(/^>\s?/gm, "")
-    .replace(/^\s*[-*+]\s+(\[[ xX]\]\s+)?/gm, "")
-    .replace(/^\s*\d+\.\s+/gm, "");
-  v.dispatch({
-    changes: { from: sel.from, to: sel.to, insert: text },
-    selection: { anchor: sel.from + text.length },
-  });
-}
-
-/** 选区包裹/解包（再次点击取消） */
-function wrapSel(v: EditorView, before: string, after = before, placeholder = t("se.phText")) {
-  const { state } = v;
-  const sel = state.selection.main;
-  const selected = state.sliceDoc(sel.from, sel.to);
-  const hasEmpty = selected.length === 0;
-  const text = hasEmpty ? placeholder : selected;
-
-  const beforeCtx = state.sliceDoc(Math.max(0, sel.from - before.length), sel.from);
-  const afterCtx = state.sliceDoc(sel.to, Math.min(state.doc.length, sel.to + after.length));
-  if (beforeCtx === before && afterCtx === after && !hasEmpty) {
-    // 解包
-    v.dispatch({
-      changes: [
-        { from: sel.from - before.length, to: sel.from, insert: "" },
-        { from: sel.to, to: sel.to + after.length, insert: "" },
-      ],
-      selection: { anchor: sel.from - before.length },
-    });
-    return;
-  }
-  v.dispatch({
-    changes: { from: sel.from, to: sel.to, insert: before + text + after },
-    selection: {
-      anchor: sel.from + before.length,
-      head: sel.from + before.length + text.length,
-    },
-  });
-}
-
-/** 链接/图片：插入后选中占位文字，直接输入替换 */
-function insertLink(v: EditorView, isImage: boolean) {
-  const { state } = v;
-  const sel = state.selection.main;
-  const selected = state.sliceDoc(sel.from, sel.to);
-  const alt = selected || (isImage ? t("se.phAlt") : t("se.phLink"));
-  const url = isImage ? t("se.phImg") : "https://";
-  const insert = `${isImage ? "!" : ""}[${alt}](${url})`;
-  v.dispatch({
-    changes: { from: sel.from, to: sel.to, insert },
-    selection: { anchor: sel.from + (isImage ? 2 : 1), head: sel.from + (isImage ? 2 : 1) + alt.length },
-  });
-}
-
-/** 行前缀切换：全部已带则去掉，否则加上 */
-function toggleLinePrefix(v: EditorView, prefix: string) {
-  const { state } = v;
-  const sel = state.selection.main;
-  const first = state.doc.lineAt(sel.from).number;
-  const last = state.doc.lineAt(sel.to).number;
-  const changes: { from: number; to?: number; insert: string }[] = [];
-  let allHave = true;
-  for (let n = first; n <= last; n++) {
-    if (!state.doc.line(n).text.startsWith(prefix)) allHave = false;
-  }
-  for (let n = first; n <= last; n++) {
-    const line = state.doc.line(n);
-    if (allHave) {
-      changes.push({ from: line.from, to: line.from + prefix.length, insert: "" });
-    } else if (!line.text.startsWith(prefix)) {
-      changes.push({ from: line.from, insert: prefix });
-    }
-  }
-  v.dispatch({ changes });
-}
-
-/** 标题切换：其它级别替换为该级别，相同则取消 */
-function toggleHeading(v: EditorView, level: number) {
-  const prefix = "#".repeat(level) + " ";
-  const { state } = v;
-  const sel = state.selection.main;
-  const first = state.doc.lineAt(sel.from).number;
-  const last = state.doc.lineAt(sel.to).number;
-  const changes: { from: number; to?: number; insert: string }[] = [];
-  const re = /^#{1,6} /;
-  for (let n = first; n <= last; n++) {
-    const line = state.doc.line(n);
-    const m = re.exec(line.text);
-    if (m && m[0] === prefix) {
-      changes.push({ from: line.from, to: line.from + prefix.length, insert: "" });
-    } else if (m) {
-      changes.push({ from: line.from, to: line.from + m[0].length, insert: prefix });
-    } else {
-      changes.push({ from: line.from, insert: prefix });
-    }
-  }
-  v.dispatch({ changes });
-}
-
-/** 块级插入（表格/分隔线）：保证前后空行 */
-function insertBlock(v: EditorView, text: string) {
-  const { state } = v;
-  const sel = state.selection.main;
-  const atLineStart = state.doc.lineAt(sel.from).from === sel.from;
-  const prefix = atLineStart ? "" : "\n\n";
-  v.dispatch({
-    changes: { from: sel.from, to: sel.to, insert: prefix + text + "\n" },
-    selection: { anchor: sel.from + prefix.length + text.length + 1 },
-  });
-}
-
-// ---- [[ ]] / #tag / ==高亮== 高亮 ----
-const reMark = /!?\[\[[^\[\]\n]+\]\]|#[\p{L}\p{N}_][\p{L}\p{N}_/-]*|==[^=\n]+==/gu;
-
-function buildDeco(v: EditorView): DecorationSet {
-  const b = new RangeSetBuilder<Decoration>();
-  for (const { from, to } of v.visibleRanges) {
-    const text = v.state.doc.sliceString(from, to);
-    let m: RegExpExecArray | null;
-    reMark.lastIndex = 0;
-    while ((m = reMark.exec(text))) {
-      const s = from + m.index;
-      const t = m[0];
-      let deco: Decoration;
-      if (t.startsWith("![[")) deco = Decoration.mark({ class: "cm-embed-mark" });
-      else if (t.startsWith("[[")) deco = Decoration.mark({ class: "cm-wikilink" });
-      else if (t.startsWith("==")) deco = Decoration.mark({ class: "cm-mark" });
-      else deco = Decoration.mark({ class: "cm-mdtag" });
-      b.add(s, s + t.length, deco);
-    }
-  }
-  return b.finish();
-}
-
-const markPlugin = ViewPlugin.fromClass(
-  class {
-    decorations: DecorationSet;
-    constructor(v: EditorView) {
-      this.decorations = buildDeco(v);
-    }
-    update(u: { docChanged: boolean; viewportChanged: boolean; view: EditorView }) {
-      if (u.docChanged || u.viewportChanged) this.decorations = buildDeco(u.view);
-    }
-  },
-  { decorations: (v) => v.decorations },
-);
-
-// ---- 补全：[[ 笔记名 / # 标签 ----
-function noteCompletion(ctx: CompletionContext) {
-  const before = ctx.state.doc.sliceString(Math.max(0, ctx.pos - 2), ctx.pos);
-  if (before !== "[[") return null;
-  return {
-    from: ctx.pos,
-    options: indexStore.linkSuggestions.map((s) => ({
-      label: s.label,
-      apply: s.label + "]]",
-      detail: s.path,
-      type: "text",
-    })),
-    validFor: /^[^\[\]]*$/,
-  };
-}
-
-function tagCompletion(ctx: CompletionContext) {
-  const word = ctx.matchBefore(/#[\p{L}\p{N}_/-]+/u);
-  if (!word) return null;
-  if (word.from === word.to && !ctx.explicit) return null;
-  return {
-    from: word.from,
-    options: indexStore.tags.map((t) => ({
-      label: "#" + t.tag,
-      detail: tf("se.nNotes", { n: t.count }),
-      type: "text",
-    })),
-    validFor: /^#[\p{L}\p{N}_/-]*$/u,
-  };
-}
-
-// ---- B7-A 档：本地符号联想 ----
-// 返回 Promise（CompletionResult | Promise<CompletionResult | null> 是 API 允许的），
-// 联想走 IPC 查符号索引，所以必须异步；ctx.explicit 表示 Ctrl+Space 强触发。
+// ---- B7-A 档：本地智能联想（多语言关键字/标准库/注解/点号成员/模板 + 当前缓冲 + 工作区符号，按需懒加载） ----
 let symbolCompletionSeq = 0;
-function symbolCompletion(ctx: CompletionContext) {
-  const word = ctx.matchBefore(/[\p{L}\p{N}_$][\p{L}\p{N}_$]*/u);
-  if (!word) return null;
-  if (word.from === word.to && !ctx.explicit) return null;
-  // 字符串字面量里不做联想：补全会打断正常输入，且几乎从不正确
+function smartCompletion(ctx: CompletionContext) {
   if (insideStringOrComment(ctx)) return null;
-  const prefix = ctx.state.sliceDoc(word.from, word.to);
   const seq = ++symbolCompletionSeq;
   const path = editor.activePath;
-  return suggestSymbols(prefix, path).then((items) => {
-    // 用户继续打字后又发起了新查询，丢弃这次过期结果，避免列表闪回旧内容
-    if (seq !== symbolCompletionSeq || !items.length) return null;
-    return {
-      from: word.from,
-      options: items.map((s) => ({
-        label: s.label,
-        detail: s.detail,
-        type: "variable",
-        // kind 已体现在 detail 里，不重复占一行
-        info: s.kind,
-      })),
-      validFor: /^[\p{L}\p{N}_$]*$/u,
-    };
-  });
+  return import("../../lib/localSuggest").then((m) =>
+    m.buildSmartCompletions(ctx, path, () => seq !== symbolCompletionSeq),
+  );
+}
+
+/** 根据文件内容与扩展名自动识别缩进风格（Tab / 2 空格 / 4 空格） */
+function detectIndent(doc: string, path: string): { unit: string; size: number; label: string } {
+  let tabs = 0;
+  let sp2 = 0;
+  let sp4 = 0;
+  const lines = doc.split("\n", 140);
+  for (const ln of lines) {
+    if (!ln.trim()) continue;
+    if (ln[0] === "\t") {
+      tabs++;
+    } else if (ln[0] === " ") {
+      let n = 0;
+      while (n < ln.length && ln[n] === " ") n++;
+      if (n === 2) sp2++;
+      else if (n >= 4 && n % 4 === 0) sp4++;
+      else if (n >= 2 && n % 2 === 0) sp2++;
+    }
+  }
+  if (tabs > sp2 + sp4 && tabs >= 2) return { unit: "\t", size: 4, label: "Tab" };
+  if (sp4 > sp2 && sp4 >= 2) return { unit: "    ", size: 4, label: "4 空格" };
+  if (sp2 > sp4 && sp2 >= 2) return { unit: "  ", size: 2, label: "2 空格" };
+  const ext = path.split(".").pop()?.toLowerCase() ?? "";
+  if (["java", "kt", "groovy", "py", "cs", "rs", "go", "c", "h", "cpp", "hpp", "php", "sql"].includes(ext)) {
+    return { unit: "    ", size: 4, label: "4 空格" };
+  }
+  return { unit: "  ", size: 2, label: "2 空格" };
+}
+
+/** 编码区 Tab：优先补全/代码模板跳转，其余始终插入缩进（多行选中整块缩进），绝不让焦点跑出编辑器 */
+function handleSmartTab(v: EditorView): boolean {
+  if (completionStatus(v.state) === "active") {
+    return acceptCompletion(v) || true;
+  }
+  if (nextSnippetField(v)) return true;
+  const { state } = v;
+  const sel = state.selection.main;
+  if (!sel.empty) {
+    const lFrom = state.doc.lineAt(sel.from);
+    const lTo = state.doc.lineAt(sel.to);
+    const firstNonWs = lFrom.from + (lFrom.text.length - lFrom.text.trimStart().length);
+    if (lTo.number > lFrom.number || sel.from <= firstNonWs) {
+      indentMore(v);
+      return true;
+    }
+  }
+  const unit = state.facet(indentUnit) || "  ";
+  // 行首空白内按 Tab 自动对齐到下一个制表位（贴合 IDEA / VSCode 手感），空行也稳定生效
+  if (sel.empty && unit !== "\t") {
+    const line = state.doc.lineAt(sel.head);
+    const before = line.text.slice(0, sel.head - line.from);
+    if (/^ *$/.test(before)) {
+      const rem = unit.length - (before.length % unit.length);
+      const pad = " ".repeat(rem || unit.length);
+      v.dispatch({
+        changes: { from: sel.head, to: sel.head, insert: pad },
+        selection: { anchor: sel.head + pad.length },
+        userEvent: "input.indent",
+      });
+      return true;
+    }
+  }
+  v.dispatch(state.replaceSelection(unit));
+  return true;
+}
+
+/** 编码区 Shift+Tab：优先回退代码模板占位符，其余减少当前/选中行缩进，绝不失焦 */
+function handleSmartShiftTab(v: EditorView): boolean {
+  if (prevSnippetField(v)) return true;
+  indentLess(v);
+  return true;
 }
 
 /** 粗判光标是否位于字符串/注释内：语言包未就绪时也保守跳过，宁可少联想不可错联想 */
 function insideStringOrComment(ctx: CompletionContext): boolean {
   const line = ctx.state.doc.lineAt(ctx.pos);
   const text = line.text.slice(0, ctx.pos - line.from);
-  // 未闭合的引号 / 块注释起始
-  const quote = (text.match(/"/g) || []).length + (text.match(/'/g) || []).length;
-  if (quote % 2 === 1) return true;
-  if (/^\s*(\/\/|#)/.test(text)) return true;
-  return /\/\*(?!(?:.|\n)*?\*\/)/.test(text) && !/\*\//.test(text);
+  // 忽略转义引号，避免 \" 误判
+  const clean = text.replace(/\\["']/g, "");
+  const dq = (clean.match(/"/g) || []).length;
+  const sq = (clean.match(/'/g) || []).length;
+  if (dq % 2 === 1 || sq % 2 === 1) return true;
+  if (/^\s*(\/\/|#|\/\*|\*\s)/.test(text)) return true;
+  return /\/\*/.test(text) && !/\*\//.test(text);
 }
 
-// ---- 粘贴图片 → 附件目录 ----
-const pasteHandler = EditorView.domEventHandlers({
-  paste(event, v) {
-    const items = event.clipboardData?.items;
-    if (!items) return false;
-    for (const item of Array.from(items)) {
-      if (item.type.startsWith("image/")) {
-        const file = item.getAsFile();
-        if (!file) continue;
-        event.preventDefault();
-        const ext = (file.name.split(".").pop() || "png").toLowerCase();
-        file.arrayBuffer().then(async (buf) => {
-          const rel = await api.saveImage(Array.from(new Uint8Array(buf)), ext);
-          v.dispatch({
-            changes: {
-              from: v.state.selection.main.head,
-              insert: `![](${rel})`,
-            },
-          });
-        });
-        return true;
-      }
-    }
-    return false;
-  },
-});
-
-// ---- Alt+点击跳定义（B5.1） ----
+// ---- Alt/Ctrl+点击跳定义（仿 IDEA） ----
 /** 同名多命中时的选择器；单命中直接跳，不打扰用户 */
-const pick = reactive<{ open: boolean; word: string; list: GotoTarget[] }>({
+const pick = reactive<{ open: boolean; word: string; list: GotoTarget[]; idx: number }>({
   open: false,
   word: "",
   list: [],
+  idx: 0,
 });
-/** Alt 按下时高亮光标下的标识符，给出「可跳转」的视觉暗示 */
+/** Alt/Ctrl 按下时高亮光标下的标识符，给出「可跳转」的视觉暗示 */
 const altHint = reactive<{ on: boolean; from: number; to: number }>({
   on: false,
   from: 0,
   to: 0,
 });
-/** 正在解析中：避免 Alt 连点打爆后端 */
+/** 正在解析中：避免连点打爆后端 */
 let defBusy = false;
+
+function isJumpMod(e: MouseEvent): boolean {
+  return (e.altKey || (e.ctrlKey && !e.shiftKey)) && !e.metaKey;
+}
+
+function clearAltHint(v?: EditorView | null) {
+  if (!altHint.on) return;
+  altHint.on = false;
+  (v ?? view)?.dispatch({ effects: hintEffect(null) });
+}
 
 function closePick() {
   pick.open = false;
   pick.list = [];
   pick.word = "";
+  pick.idx = 0;
 }
 
-/** 跳到目标位置；跨文件时走 openNote + pendingJump（同 RefsPanel 已验证的模式） */
+/** 跳到目标位置；跳转前写入导航历史以便 Alt+← 返回 */
 function gotoTarget(tg: GotoTarget) {
   const cur = editor.activePath;
+  if (cur) {
+    void import("../../lib/gotoDef").then((m) => m.recordNavLocation(cur, editor.cursorLine));
+  }
   closePick();
   if (tg.path === cur) {
-    gotoLine(Math.max(0, tg.line - 1));
+    gotoLine(Math.max(0, tg.line - 1), true);
     return;
   }
-  // openNote 会保存当前编辑内容并切 activePath，pendingJump 由 watch 消费
   editor.pendingJump = { line: Math.max(0, tg.line - 1) };
   void editor.openNote(tg.path);
 }
 
-async function doGoto(word: string, anchor?: number) {
+function wordAtPos(lineText: string, relPos: number): string {
+  const isIdent = (ch: string) => /[\p{L}\p{N}_$]/u.test(ch);
+  let p = Math.min(relPos, Math.max(0, lineText.length - 1));
+  if (!isIdent(lineText[p] ?? "") && p > 0 && isIdent(lineText[p - 1] ?? "")) p -= 1;
+  if (!isIdent(lineText[p] ?? "")) return "";
+  let l = p;
+  while (l > 0 && isIdent(lineText[l - 1])) l -= 1;
+  let r = p + 1;
+  while (r < lineText.length && isIdent(lineText[r])) r += 1;
+  return lineText.slice(l, r);
+}
+
+async function doGoto(word: string, anchor?: number, activeView?: EditorView) {
   if (defBusy || !word) return;
   defBusy = true;
   try {
-    const list = await resolveDefinition(word, editor.activePath);
+    const v = activeView ?? view;
+    const pos = anchor ?? v?.state.selection.main.head ?? 0;
+    const line = v ? v.state.doc.lineAt(Math.min(pos, v.state.doc.length)) : null;
+    const { resolveDefinition } = await import("../../lib/gotoDef");
+    const list = await resolveDefinition(
+      word,
+      editor.activePath,
+      v && line
+        ? {
+            docText: v.state.doc.toString(),
+            lineText: line.text,
+            lineNo: line.number,
+            col: pos - line.from,
+          }
+        : undefined,
+    );
     if (!list.length) {
-      flashHint(t("gd.notFound"));
+      flashHint(`${t("gd.notFound")}：${word}`);
       return;
     }
     if (list.length === 1) gotoTarget(list[0]);
     else {
       pick.word = word;
       pick.list = list;
+      pick.idx = 0;
       pick.open = true;
-      // 落在光标处，比鼠标位置更稳定（mousedown 已把光标移到点击点）
-      if (view && anchor !== undefined) {
-        const c = view.coordsAtPos(anchor);
+      if (v) {
+        const c = v.coordsAtPos(Math.min(pos, v.state.doc.length));
         if (c) placePick(c.left, c.bottom);
         else placePick(0, 0);
       }
@@ -555,7 +562,7 @@ async function doGoto(word: string, anchor?: number) {
   }
 }
 
-/** 顶部瞬时提示（找不到定义时用，220ms 自动消失） */
+/** 顶部瞬时提示（找不到定义时用，2200ms 自动消失） */
 const flash = reactive({ msg: "", on: false });
 let flashTimer: number | undefined;
 function flashHint(msg: string) {
@@ -575,68 +582,83 @@ function kindTag(kind: string): string {
       method: "M",
       function: "F",
       field: "A",
+      variable: "V",
+      param: "P",
+      file: "#",
     }[kind] ?? "?"
   );
 }
 
-/** 选择器定位：跟随 Alt 提示位置，夹在编辑器可视区内 */
+/** 选择器定位：跟随光标位置，夹在编辑器可视区内 */
 const pickPos = reactive({ x: 0, y: 0 });
 function placePick(clientX: number, clientY: number) {
   const wrap = wrapEl.value;
   if (!wrap) return;
   const r = wrap.getBoundingClientRect();
   const w = 320;
-  const h = Math.min(pick.list.length * 26 + 12, 300);
+  const h = Math.min(pick.list.length * 26 + 34, 300);
   pickPos.x = Math.min(Math.max(8, clientX - r.left), Math.max(8, r.width - w - 8));
   pickPos.y = Math.min(Math.max(8, clientY - r.top + 18), Math.max(8, r.height - h - 8));
 }
 
 /**
- * Alt+点击：取光标处标识符并跳转。
- * 只在代码语境生效（md 下 Alt 是无害的，但符号索引对 md 无意义，故不启用）。
+ * Alt/Ctrl+点击：取光标处标识符或 import 路径并跳转。
+ * 只在代码语境生效（md 下无符号索引，故不启用）。
  */
 const gotoDefHandler = EditorView.domEventHandlers({
   mousedown(event, v) {
-    if (!event.altKey || event.button !== 0 || isMd.value) return false;
+    if (isMd.value) return false;
+    if (!isJumpMod(event) || event.button !== 0) {
+      if (pick.open) closePick();
+      return false;
+    }
     const pos = v.posAtCoords({ x: event.clientX, y: event.clientY });
     if (pos === null || pos === undefined) return false;
-    const word = wordAtPos(v.state.doc.toString(), pos);
+    const line = v.state.doc.lineAt(pos);
+    const word = wordAtPos(line.text, pos - line.from);
     if (!word) return false;
     event.preventDefault();
     event.stopPropagation();
+    clearAltHint(v);
     closePick();
-    void doGoto(word, pos);
+    void doGoto(word, pos, v);
     return true;
   },
   mousemove(event, v) {
     if (isMd.value) return false;
-    const alt = event.altKey;
-    if (!alt) {
-      if (altHint.on) {
-        altHint.on = false;
-        v.dispatch({ effects: hintEffect(null) });
-      }
+    if (!isJumpMod(event)) {
+      clearAltHint(v);
       return false;
     }
     const pos = v.posAtCoords({ x: event.clientX, y: event.clientY });
     if (pos === null || pos === undefined) {
-      altHint.on = false;
+      clearAltHint(v);
       return false;
     }
-    const text = v.state.doc.toString();
-    const word = wordAtPos(text, pos);
-    if (!word) {
-      altHint.on = false;
-      return false;
-    }
-    // 用行内偏移反推 from/to（wordAtPos 只返回词，不返回区间）
     const line = v.state.doc.lineAt(pos);
-    const rel = text.indexOf(word, line.from);
-    const from = rel >= 0 && rel + word.length <= line.to ? rel : line.from;
+    const relPos = pos - line.from;
+    const word = wordAtPos(line.text, relPos);
+    if (!word) {
+      clearAltHint(v);
+      return false;
+    }
+    const isIdent = (ch: string) => /[\p{L}\p{N}_$]/u.test(ch);
+    let p = Math.min(relPos, Math.max(0, line.text.length - 1));
+    if (!isIdent(line.text[p] ?? "") && p > 0 && isIdent(line.text[p - 1] ?? "")) p -= 1;
+    while (p > 0 && isIdent(line.text[p - 1])) p -= 1;
+    const from = line.from + p;
+    const to = from + word.length;
+    if (altHint.on && altHint.from === from && altHint.to === to) {
+      return false;
+    }
     altHint.on = true;
     altHint.from = from;
-    altHint.to = from + word.length;
-    v.dispatch({ effects: hintEffect(Decoration.set(hintMark.range(from, from + word.length))) });
+    altHint.to = to;
+    v.dispatch({ effects: hintEffect(Decoration.set(hintMark.range(from, to))) });
+    return false;
+  },
+  mouseleave(_event, v) {
+    clearAltHint(v);
     return false;
   },
 });
@@ -656,61 +678,75 @@ const hintState = StateField.define<DecorationSet>({
 const hintEffect = (v: DecorationSet | null) => setHint.of(v ?? Decoration.none);
 
 function makeState(): EditorState {
+  boundDocPath = editor.activePath;
   const md = isMd.value;
+  const indent = detectIndent(editor.content, editor.activePath);
+  editor.indentLabel = indent.label;
   const exts: Extension[] = [
     history(),
-    // AI5：选区变化时把选中的代码挂到 agent store（Ctrl+I 唤起 AI 直接可用）
-    EditorView.updateListener.of(() => syncSelectionRef?.()),
+    EditorState.tabSize.of(indent.size),
+    indentUnit.of(indent.unit),
     keymap.of([
-      // Ctrl+B 加粗 / Ctrl+I 斜体（Obsidian 习惯，仅 md 生效）
-      { key: "Mod-b", run: () => (view ? (wrapSel(view, "**"), true) : false) },
-      { key: "Mod-i", run: () => (view ? (wrapSel(view, "*"), true) : false) },
+      { key: "Tab", run: handleSmartTab, preventDefault: true },
+      { key: "Shift-Tab", run: handleSmartShiftTab, preventDefault: true },
+      ...(md
+        ? [
+            // Ctrl+B 加粗 / Ctrl+I 斜体（仅 md 生效；代码模式下 Ctrl+I 唤起 AI 面板）
+            { key: "Mod-b", run: () => (view ? (runAction("bold"), true) : false) },
+            { key: "Mod-i", run: () => (view ? (runAction("italic"), true) : false) },
+          ]
+        : [
+            {
+              key: "Mod-i",
+              run: () => {
+                agentStore.openPanel();
+                return true;
+              },
+            },
+            ...closeBracketsKeymap,
+          ]),
       ...defaultKeymap,
       ...historyKeymap,
     ]),
-    // md 保持默认高亮 + UI 令牌；代码文件走可切换配色主题（--code-* 变量驱动）
-    ...(md ? [syntaxHighlighting(defaultHighlightStyle)] : codeThemeExtensions()),
+    // md 保持默认高亮 + UI 令牌；代码文件按需注入 editorThemes 语法高亮与配色变量
+    themeComp.of(md ? [syntaxHighlighting(defaultHighlightStyle)] : []),
     langComp.of([]),
+    propsUnicodeComp.of([]),
+    mdExtComp.of([]),
+    predictComp.of([]),
+    ideaKeymapComp.of([]),
+    vcsComp.of([]),
+    bmComp.of([]),
     EditorView.updateListener.of((u) => {
       if (u.docChanged && !syncing) {
-        syncing = true;
-        editor.setContent(u.state.doc.toString());
-        syncing = false;
+        scheduleDocSync();
       }
-      if (u.selectionSet || u.docChanged) updateAiButton();
+      if (u.selectionSet || u.docChanged) {
+        scheduleSelectionSync();
+      }
     }),
   ];
   if (md) {
-    exts.push(
-      markdown(),
-      markPlugin,
-      autocompletion({
-        override: [
-          (ctx: CompletionContext): CompletionResult | null => noteCompletion(ctx) ?? tagCompletion(ctx),
-        ],
-      }),
-      pasteHandler,
-      EditorView.lineWrapping,
-    );
+    exts.push(EditorView.lineWrapping);
   } else {
-    // 代码文件：行号 + 折叠 + 括号匹配 + 自动补括号；不折行（横向滚动）
+    // 代码文件：行号 + 折叠 + 括号匹配 + 自动补括号 + 活动行号高亮；不折行（横向滚动）
     exts.push(
       lineNumbers(),
       foldGutter(),
       indentOnInput(),
-      indentUnit.of("  "),
       bracketMatching(),
       closeBrackets(),
       highlightActiveLine(),
+      highlightActiveLineGutter(),
       // Alt+点击跳定义 + Alt 悬停高亮（仅代码语境，md 无符号索引）
       hintState,
       gotoDefHandler,
-      // B7-A 档：本地符号联想（复用 code_index，零依赖零模型不联网）
+      // B7-A 档：语言语法/标准库/注解/成员/模板 + 工作区符号融合联想（不 override，保留语言包自带补全）
+      EditorState.languageData.of(() => [{ autocomplete: smartCompletion }]),
       autocompletion({
-        override: [symbolCompletion],
         activateOnTyping: true,
-        // 打字时不因「已高亮」而吞掉补全请求，否则联想很难主动弹出
-        icons: false,
+        maxRenderedOptions: 32,
+        icons: true,
       }),
       keymap.of([...foldKeymap]),
     );
@@ -719,7 +755,7 @@ function makeState(): EditorState {
     EditorView.theme({
       "&": {
         height: "100%",
-        fontSize: md ? "var(--font-text-size)" : "calc(13px * var(--font-scale))",
+        fontSize: md ? "var(--font-text-size)" : "calc(14px * var(--font-scale))",
       },
       ".cm-scroller": {
         fontFamily: md ? "var(--font-text)" : "var(--font-mono)",
@@ -733,14 +769,123 @@ function makeState(): EditorState {
   return EditorState.create({ doc: editor.content, extensions: exts });
 }
 
-/** 代码文件的语言包按需异步加载，就绪后注入语言舱 */
+/** IDEA Ctrl+B / F4 / F12：跳转到光标下标识符的定义 */
+function gotoDefAtCursor(v: EditorView): boolean {
+  if (isMd.value) return false;
+  const pos = v.state.selection.main.head;
+  const line = v.state.doc.lineAt(pos);
+  const word = wordAtPos(line.text, pos - line.from);
+  if (!word) return false;
+  closePick();
+  void doGoto(word, pos, v);
+  return true;
+}
+
+/** IDEA Alt+F7：打开右侧引用面板并查找光标下符号的跨文件引用 */
+function findUsagesAtCursor(v: EditorView): boolean {
+  if (isMd.value) return false;
+  const pos = v.state.selection.main.head;
+  const line = v.state.doc.lineAt(pos);
+  const word = wordAtPos(line.text, pos - line.from);
+  void import("../../stores/ui").then(({ useUiStore }) => {
+    const ui = useUiStore();
+    ui.rightVisible = true;
+    ui.setRightTab("refs");
+    if (word) {
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent("emd-find-usages", { detail: word }));
+      }, 60);
+    }
+  });
+  return true;
+}
+
+/** 语言包（含 Markdown 与各代码语言）按需异步加载，就绪后注入语言舱；序列号防快速切标签串包 */
+let langSeq = 0;
 function loadLanguage() {
-  const spec = codeLangOf(editor.activePath);
-  if (!spec) return;
+  const path = editor.activePath;
+  const seq = ++langSeq;
+  if (!path) {
+    view?.dispatch({ effects: [langComp.reconfigure([]), ideaKeymapComp.reconfigure([])] });
+    return;
+  }
+  const md = isMarkdown(path);
+  // 懒加载 IDEA 编辑器快捷键（查找/替换/复制行/删行/跳定义/查引用等，零首屏占用）
+  import("../../lib/ideaKeymap")
+    .then((m) => {
+      if (seq !== langSeq || !view) return;
+      const ext = m.createIdeaKeymapExtension({
+        isMd: md,
+        getPath: () => editor.activePath,
+        onGotoDef: gotoDefAtCursor,
+        onFindUsages: findUsagesAtCursor,
+        onNavBack: () => (window.dispatchEvent(new CustomEvent("emd-nav-go", { detail: "back" })), true),
+        onNavForward: () => (window.dispatchEvent(new CustomEvent("emd-nav-go", { detail: "fwd" })), true),
+      });
+      view.dispatch({ effects: ideaKeymapComp.reconfigure([ext]) });
+    })
+    .catch(() => {
+      /* 忽略 */
+    });
+  // 懒加载行级 VCS 修改背景标记与提交追溯槽、以及书签槽（仅代码文件，零首屏占用）
+  if (!md) {
+    import("../../lib/editorVcs")
+      .then((m) => {
+        if (seq !== langSeq || !view || isMarkdown(editor.activePath)) return;
+        view.dispatch({ effects: vcsComp.reconfigure([m.createVcsEditorExtension(() => editor.activePath)]) });
+        void m.refreshVcsLineChanges(view, editor.activePath);
+        if (blameEnabled) void m.setEditorBlameVisible(view, editor.activePath, true);
+      })
+      .catch(() => {
+        /* 忽略 */
+      });
+    import("../../lib/bookmarks")
+      .then((m) => {
+        if (seq !== langSeq || !view || isMarkdown(editor.activePath)) return;
+        view.dispatch({ effects: bmComp.reconfigure([m.createBookmarkExtension()]) });
+        m.syncEditorBookmarks(view, editor.activePath);
+      })
+      .catch(() => {
+        /* 忽略 */
+      });
+  } else {
+    view?.dispatch({ effects: [vcsComp.reconfigure([]), bmComp.reconfigure([])] });
+  }
+  if (md) {
+    view?.dispatch({ effects: predictComp.reconfigure([]) });
+    import("@codemirror/lang-markdown")
+      .then((m) => {
+        if (seq === langSeq) view?.dispatch({ effects: langComp.reconfigure([m.markdown()]) });
+      })
+      .catch(() => {
+        /* 语言包加载失败则保持基础编辑 */
+      });
+    return;
+  }
+  // 代码文件按需挂载 AI 行内代码预测（懒加载，零首屏占用）
+  import("../../lib/codePredict")
+    .then((m) => {
+      if (seq !== langSeq || !view || isMarkdown(editor.activePath)) return;
+      const ext = m.createCodePredictExtension({
+        getPath: () => editor.activePath,
+        isEnabled: () =>
+          settings.data.ai_code_predict &&
+          (settings.data.local_llm_enabled || !!settings.data.ai_api_key.trim()),
+      });
+      view.dispatch({ effects: predictComp.reconfigure([ext]) });
+    })
+    .catch(() => {
+      /* 忽略 */
+    });
+  const spec = codeLangOf(path);
+  if (!spec) {
+    view?.dispatch({ effects: langComp.reconfigure([]) });
+    return;
+  }
   spec
     .load()
     .then((exts) => {
-      view?.dispatch({ effects: langComp.reconfigure(exts) });
+      if (seq === langSeq) view?.dispatch({ effects: langComp.reconfigure(exts) });
     })
     .catch(() => {
       /* 语言包加载失败则保持纯文本编辑 */
@@ -748,27 +893,36 @@ function loadLanguage() {
 }
 
 /**
- * 同步代码配色主题变量到宿主元素。
- * 高亮样式与 chrome 都引用 --code-* 变量，换肤只需重设变量（零重建）；
- * md 模式清除变量，回落 UI 令牌。
+ * 同步代码配色主题变量与高亮扩展（按需懒加载 editorThemes，零首屏占用）。
+ * 换肤只需重设变量（零重建）；md 模式清除变量，回落 UI 令牌。
  */
+let themeSeq = 0;
 function syncThemeVars() {
   const el = host.value;
   if (!el) return;
-  if (isMd.value) {
-    applyCodeThemeVars(el, null);
-    return;
-  }
-  applyCodeThemeVars(el, resolveCodeTheme(settings.data.code_theme, settings.data.theme));
+  const seq = ++themeSeq;
+  const md = isMd.value;
+  void import("../../lib/editorThemes").then((m) => {
+    if (seq !== themeSeq || !host.value) return;
+    if (md) {
+      m.applyCodeThemeVars(host.value, null);
+      view?.dispatch({ effects: themeComp.reconfigure([syntaxHighlighting(defaultHighlightStyle)]) });
+      return;
+    }
+    m.applyCodeThemeVars(host.value, m.resolveCodeTheme(settings.data.code_theme, settings.data.theme));
+    view?.dispatch({ effects: themeComp.reconfigure(m.codeThemeExtensions()) });
+  });
 }
 
-/** 定位到某行（0 基）并滚动到可视区顶部 */
-function gotoLine(line: number) {
+/** 定位到某行（0 基）及可选列（1 基）并滚动到可视区 */
+function gotoLine(line: number, center = false, col?: number) {
   if (!view) return;
   const l = view.state.doc.line(Math.min(Math.max(1, line + 1), view.state.doc.lines));
+  const offset = col && col > 1 ? Math.min(col - 1, l.length) : 0;
+  const pos = l.from + offset;
   view.dispatch({
-    selection: { anchor: l.from },
-    effects: EditorView.scrollIntoView(l.from, { y: "start" }),
+    selection: { anchor: pos },
+    effects: EditorView.scrollIntoView(pos, { y: center ? "center" : "start" }),
   });
   view.focus();
 }
@@ -786,7 +940,7 @@ onMounted(() => {
     const sel = v.state.selection.main;
     const path = editor.activePath;
     if (sel.empty || !path) {
-      agentStore.setSelectionContext(null);
+      if (agentStore.contextSelection !== null) agentStore.setSelectionContext(null);
       return;
     }
     const text = v.state.sliceDoc(sel.from, sel.to);
@@ -814,12 +968,26 @@ onMounted(() => {
     agentStore.openPanel();
   };
   window.addEventListener("keydown", onAskAi);
-  // Alt+点击后的消歧：Esc 关选择器，数字键直选（≤9 项）
+  // Alt/Ctrl+点击后的消歧：↑↓ 移动、Enter 确认、Esc 关闭、数字键直选（≤9 项）
   const onPickKey = (e: KeyboardEvent) => {
     if (!pick.open) return;
     if (e.key === "Escape") {
       e.preventDefault();
       closePick();
+      return;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const n = pick.list.length;
+      if (n) pick.idx = (pick.idx + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
+      return;
+    }
+    if (e.key === "Enter") {
+      const it = pick.list[pick.idx];
+      if (it) {
+        e.preventDefault();
+        gotoTarget(it);
+      }
       return;
     }
     if (/^[1-9]$/.test(e.key)) {
@@ -830,29 +998,110 @@ onMounted(() => {
       }
     }
   };
+  const onModKeyUp = (e: KeyboardEvent) => {
+    if (e.key === "Alt" || e.key === "Control") clearAltHint();
+  };
+  const onWinBlur = () => clearAltHint();
   window.addEventListener("keydown", onPickKey);
+  window.addEventListener("keyup", onModKeyUp);
+  window.addEventListener("blur", onWinBlur);
   onUnmounted(() => {
     window.removeEventListener("keydown", onAskAi);
     window.removeEventListener("keydown", onPickKey);
+    window.removeEventListener("keyup", onModKeyUp);
+    window.removeEventListener("blur", onWinBlur);
   });
 
   syncSelectionRef = syncSelection;
+  editor.registerLiveFlush(flushDocNow);
   // 初始化时同步一次（可能已有选区）
   syncSelection();
+  // 首开文件即刻按需加载语言包与消费待跳转行（修复首次打开代码文件无语法高亮与行跳转失效）
+  loadLanguage();
+  syncPropsUnicode();
+  syncMdExtensions();
+  if (editor.pendingJump?.line !== undefined) {
+    const jump = editor.pendingJump;
+    editor.pendingJump = jump.anchor ? { anchor: jump.anchor } : null;
+    gotoLine(jump.line!, true);
+  }
 
   // 容器尺寸变化（拖窗口/拖分屏分隔条）后强制重新测量，避免留白
   const ro = new ResizeObserver(() => view?.requestMeasure());
   ro.observe(host.value);
   onUnmounted(() => ro.disconnect());
 
-  // 大纲/搜索跳转到某行
-  const onGoto = (e: Event) => gotoLine((e as CustomEvent<number>).detail);
+  // 分屏模式双向滚动同步（rAF 节流 + 防互锁）
+  let edScrollLockUntil = 0;
+  let edScrollRaf = 0;
+  const scroller = view.scrollDOM;
+  const onEdScroll = () => {
+    if (!isMd.value || editor.mode !== "split") return;
+    if (performance.now() < edScrollLockUntil || edScrollRaf) return;
+    edScrollRaf = requestAnimationFrame(() => {
+      edScrollRaf = 0;
+      const max = scroller.scrollHeight - scroller.clientHeight;
+      if (max <= 0) return;
+      window.dispatchEvent(new CustomEvent("emd-editor-scroll", { detail: scroller.scrollTop / max }));
+    });
+  };
+  const onPreviewScroll = (ev: Event) => {
+    if (!isMd.value || editor.mode !== "split") return;
+    const ratio = (ev as CustomEvent<number>).detail;
+    if (typeof ratio !== "number" || Number.isNaN(ratio)) return;
+    const max = scroller.scrollHeight - scroller.clientHeight;
+    if (max <= 0) return;
+    edScrollLockUntil = performance.now() + 120;
+    scroller.scrollTop = ratio * max;
+  };
+  scroller.addEventListener("scroll", onEdScroll, { passive: true });
+  window.addEventListener("emd-preview-scroll", onPreviewScroll);
+
+  // 大纲/搜索/状态栏跳转到某行（兼容纯数字行号或 { line, col } 对象）
+  const onGoto = (e: Event) => {
+    const d = (e as CustomEvent<number | { line: number; col?: number }>).detail;
+    if (typeof d === "number") gotoLine(d, true);
+    else if (d && typeof d.line === "number") gotoLine(d.line, true, d.col);
+  };
+  const onBookmarksChanged = () => {
+    if (!view || isMd.value || !editor.activePath) return;
+    const v = view;
+    const p = editor.activePath;
+    void import("../../lib/bookmarks").then((m) => m.syncEditorBookmarks(v, p));
+  };
+  const onToggleBlame = (e: Event) => {
+    blameEnabled = !!(e as CustomEvent<boolean>).detail;
+    if (!view || isMd.value || !editor.activePath) return;
+    const v = view;
+    const p = editor.activePath;
+    void import("../../lib/editorVcs").then((m) => m.setEditorBlameVisible(v, p, blameEnabled));
+  };
+  const onVcsRefresh = () => {
+    if (!view || isMd.value || !editor.activePath) return;
+    const v = view;
+    const p = editor.activePath;
+    void import("../../lib/editorVcs").then((m) => {
+      m.clearBlameCache();
+      void m.refreshVcsLineChanges(v, p);
+      if (blameEnabled) void m.setEditorBlameVisible(v, p, true);
+    });
+  };
   window.addEventListener("emd-goto-line", onGoto);
+  window.addEventListener("emd-bookmarks-changed", onBookmarksChanged);
+  window.addEventListener("emd-toggle-blame", onToggleBlame);
+  window.addEventListener("emd-vcs-refreshed", onVcsRefresh);
   window.addEventListener("emd-format", onFormatEvent);
   window.addEventListener("emd-insert-text", onInsertText);
   window.addEventListener("emd-replace-selection", onReplaceSelection);
   onUnmounted(() => {
+    if (selRaf) cancelAnimationFrame(selRaf);
+    if (edScrollRaf) cancelAnimationFrame(edScrollRaf);
+    scroller.removeEventListener("scroll", onEdScroll);
+    window.removeEventListener("emd-preview-scroll", onPreviewScroll);
     window.removeEventListener("emd-goto-line", onGoto);
+    window.removeEventListener("emd-bookmarks-changed", onBookmarksChanged);
+    window.removeEventListener("emd-toggle-blame", onToggleBlame);
+    window.removeEventListener("emd-vcs-refreshed", onVcsRefresh);
     window.removeEventListener("emd-format", onFormatEvent);
     window.removeEventListener("emd-insert-text", onInsertText);
     window.removeEventListener("emd-replace-selection", onReplaceSelection);
@@ -860,17 +1109,34 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  if (flashTimer) window.clearTimeout(flashTimer);
+  flushDocNow();
+  editor.registerLiveFlush(null);
   view?.destroy();
   view = null;
 });
 
-// 切换文件 → 重建文档
+// 切换文件 → 先刷写上一个文件的节流缓冲，再重建新文档
 watch(
   () => editor.openToken,
   () => {
-    view?.setState(makeState());
+    if (boundDocPath && boundDocPath !== editor.activePath) {
+      flushDocNow();
+    } else if (docSyncTimer) {
+      clearTimeout(docSyncTimer);
+      docSyncTimer = null;
+      docPendingFlush = false;
+    }
+    syncing = true;
+    try {
+      view?.setState(makeState());
+    } finally {
+      syncing = false;
+    }
     // 代码文件：异步加载语言包
     loadLanguage();
+    syncPropsUnicode();
+    syncMdExtensions();
     // 文件类型可能变化（md ↔ 代码），同步配色主题变量
     syncThemeVars();
     // 反链等行号跳转：纯源码模式没有预览组件兜底，这里直接定位；
@@ -878,18 +1144,48 @@ watch(
     const jump = editor.pendingJump;
     if (jump?.line !== undefined) {
       editor.pendingJump = jump.anchor ? { anchor: jump.anchor } : null;
-      gotoLine(jump.line);
+      gotoLine(jump.line, true);
     }
   },
 );
 
+// .properties Unicode 转义解码开关即时重配
+watch(
+  () => editor.decodePropsUnicode,
+  () => {
+    syncPropsUnicode();
+  },
+);
+
 // 外部写入（属性面板 / 模板插入）→ 同步到编辑器
+// 关键防串写：仅在 boundDocPath === editor.activePath 时同步，且必须置 syncing = true，
+// 防止切换文件时 watch(editor.content) 抢先在 watch(openToken) 之前触发 scheduleDocSync 把新文件内容误写回旧文件！
 watch(
   () => editor.content,
   (c) => {
-    if (!view || syncing) return;
+    if (!view || syncing || boundDocPath !== editor.activePath) return;
     if (view.state.doc.toString() !== c) {
-      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: c } });
+      syncing = true;
+      try {
+        view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: c } });
+      } finally {
+        syncing = false;
+      }
+    }
+  },
+);
+
+// 代码保存完成后即时刷新行级修改高亮与提交追溯缓存
+watch(
+  () => editor.saving,
+  (saving, prev) => {
+    if (prev && !saving && view && !isMd.value && editor.activePath) {
+      const v = view;
+      const p = editor.activePath;
+      void import("../../lib/editorVcs").then((m) => {
+        m.clearBlameCache(p);
+        void m.refreshVcsLineChanges(v, p);
+      });
     }
   },
 );
@@ -923,6 +1219,31 @@ watch(
 }
 .se-ai-btn:hover {
   background: var(--interactive-accent-hover);
+}
+/* 行内幽灵代码预测样式 */
+:deep(.cm-ghost-wrap) {
+  pointer-events: none;
+  user-select: none;
+}
+:deep(.cm-ghost-text) {
+  color: var(--text-faint);
+  opacity: 0.78;
+  font-style: italic;
+  white-space: pre;
+}
+:deep(.cm-ghost-tab) {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-faint);
+  font-family: var(--font-ui);
+  font-size: 9px;
+  font-style: normal;
+  line-height: 14px;
+  vertical-align: middle;
 }
 /* 高频交互必须给按压反馈；scoped 组件要自己写（anim.css 全局选择器命不中） */
 .se-ai-btn:active {
@@ -988,7 +1309,8 @@ watch(
   cursor: pointer;
   transition: background var(--anim-hover);
 }
-.gd-pick-row:hover {
+.gd-pick-row:hover,
+.gd-pick-row.is-active {
   background: var(--background-modifier-hover);
 }
 /* scoped 组件必须自带按压反馈（anim.css 全局选择器命不中） */
@@ -1055,6 +1377,7 @@ watch(
   width: 100%;
   min-height: 0;
   overflow: hidden;
+  contain: layout style;
 }
 .cm-host .cm-editor {
   height: 100%;
@@ -1076,19 +1399,31 @@ watch(
   text-underline-offset: 3px;
   cursor: pointer;
 }
-/* 代码文件：显示行号/折叠槽 */
+.cm-host .cm-prop-unicode {
+  border-bottom: 1px dashed var(--background-modifier-border-hover);
+}
+/* 代码文件：显示行号/折叠/提交追溯槽（必须 flex 横向排布，避免多列错位） */
 .cm-host.is-code .cm-gutters {
-  display: block;
+  display: flex;
   background: var(--code-bg, var(--background-primary));
   border-right: 1px solid var(--code-border, var(--background-modifier-border));
-  color: var(--code-gutter-fg, var(--text-faint));
+  color: var(--code-gutter-fg, var(--text-muted));
   font-family: var(--font-mono);
   font-size: calc(12px * var(--font-scale));
-  min-width: 44px;
+}
+.cm-host.is-code .cm-lineNumbers {
+  min-width: 42px;
+}
+.cm-host.is-code .cm-lineNumbers .cm-gutterElement {
+  padding: 0 8px 0 10px;
+  text-align: right;
+  opacity: 0.72;
 }
 .cm-host.is-code .cm-activeLineGutter {
   background: var(--code-line, var(--background-primary-alt));
-  color: var(--code-fg, var(--text-muted));
+  color: var(--code-fg, var(--text-normal));
+  opacity: 1 !important;
+  font-weight: 600;
 }
 .cm-host.is-code .cm-foldGutter span {
   color: var(--text-faint);
@@ -1121,8 +1456,143 @@ watch(
 .cm-host .cm-content ::selection {
   background: var(--code-selection, var(--selection-background)) !important;
 }
+.cm-host .cm-tooltip {
+  background: var(--background-secondary) !important;
+  color: var(--text-normal) !important;
+  border: 1px solid var(--background-modifier-border) !important;
+  border-radius: var(--radius-m);
+  box-shadow: var(--shadow-l2);
+  overflow: hidden;
+}
+.cm-host .cm-tooltip.cm-tooltip-autocomplete {
+  min-width: 240px;
+  max-width: 440px;
+  padding: 4px;
+  animation: cm-ac-in var(--dur-fast) var(--anim-ease-out);
+}
+@keyframes cm-ac-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+}
 .cm-host .cm-tooltip-autocomplete > ul {
   font-family: var(--font-ui);
-  max-height: 240px;
+  max-height: 264px;
+}
+.cm-host .cm-tooltip-autocomplete > ul > li {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px !important;
+  border-radius: var(--radius-s);
+  line-height: 1.35;
+}
+.cm-host .cm-tooltip-autocomplete > ul > li[aria-selected] {
+  background: var(--interactive-accent-hover-alt) !important;
+  color: var(--text-normal) !important;
+}
+.cm-host .cm-completionIcon {
+  width: 17px !important;
+  height: 17px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border-radius: var(--radius-s);
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  font-style: normal;
+  flex-shrink: 0;
+  opacity: 0.95;
+}
+.cm-host .cm-completionIcon:after {
+  content: "·";
+}
+.cm-host .cm-completionIcon-keyword {
+  color: var(--code-kw, var(--text-accent));
+}
+.cm-host .cm-completionIcon-keyword:after {
+  content: "K";
+}
+.cm-host .cm-completionIcon-class,
+.cm-host .cm-completionIcon-type {
+  color: var(--code-type, var(--text-success));
+}
+.cm-host .cm-completionIcon-class:after,
+.cm-host .cm-completionIcon-type:after {
+  content: "C";
+}
+.cm-host .cm-completionIcon-interface:after {
+  content: "I";
+}
+.cm-host .cm-completionIcon-enum:after {
+  content: "E";
+}
+.cm-host .cm-completionIcon-method,
+.cm-host .cm-completionIcon-function {
+  color: var(--code-func, var(--text-warning));
+}
+.cm-host .cm-completionIcon-method:after,
+.cm-host .cm-completionIcon-function:after {
+  content: "M";
+}
+.cm-host .cm-completionIcon-property:after {
+  content: "P";
+}
+.cm-host .cm-completionIcon-variable:after {
+  content: "V";
+}
+.cm-host .cm-completionIcon-constant {
+  color: var(--code-meta, var(--text-accent));
+}
+.cm-host .cm-completionIcon-constant:after {
+  content: "@";
+}
+.cm-host .cm-completionIcon-text {
+  color: var(--text-accent);
+  background: var(--interactive-accent-hover-alt);
+}
+.cm-host .cm-completionIcon-text:after {
+  content: "S";
+}
+.cm-host .cm-completionLabel {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--text-normal);
+  flex-shrink: 0;
+}
+.cm-host .cm-completionMatchedText {
+  color: var(--text-accent);
+  text-decoration: none !important;
+  font-weight: 600;
+}
+.cm-host .cm-completionDetail {
+  margin-left: auto !important;
+  padding-left: 12px;
+  font-family: var(--font-ui);
+  font-style: normal !important;
+  font-size: 11px;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cm-host .cm-panels,
+.cm-host .cm-panel.cm-search {
+  background: var(--background-secondary) !important;
+  color: var(--text-normal) !important;
+  border-color: var(--background-modifier-border) !important;
+}
+.cm-host .cm-panel.cm-search input,
+.cm-host .cm-panel.cm-search button {
+  background: var(--background-primary) !important;
+  color: var(--text-normal) !important;
+  border: 1px solid var(--background-modifier-border) !important;
+  border-radius: var(--radius-s);
 }
 </style>

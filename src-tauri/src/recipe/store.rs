@@ -79,7 +79,7 @@ pub fn list(root: &Path) -> Vec<Recipe> {
             }
         }
     }
-    out.sort_by(|a, b| a.id().cmp(&b.id()));
+    out.sort_by_key(|a| a.id());
     out
 }
 

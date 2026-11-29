@@ -2,6 +2,7 @@
 //! - 流式对话（OpenAI 兼容 / Anthropic 双协议 SSE，事件推送增量，可取消）
 //! - 命令执行（工具链环境注入、输出流事件、进程树中止、危险命令硬拦截）
 //! - 会话持久化（.easyide/sessions/*.json）
+//!
 //! Agent 循环（工具调用→观察→继续）由前端编排，Rust 是无状态执行器 + 确认门后端。
 
 use crate::config;
@@ -14,10 +15,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 
+/// 对话附带的图片（多模态识图：粘贴截图 / 拖拽 / 选图，支持 OpenAI 与 Anthropic 双协议）
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentImage {
+    #[serde(default)]
+    pub name: String,
+    pub mime: String,
+    /// 纯 base64 编码（不含 data:...;base64, 前缀）
+    pub data: String,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct AgentMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<AgentImage>,
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
@@ -110,7 +123,7 @@ fn kill_process_tree(pid: u32) {
         Ok(out) => eprintln!(
             "[清理] taskkill PID {} 未成功（进程可能已退出）：{}",
             pid,
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::toolchain::decode_console_bytes(&out.stderr).trim()
         ),
         Err(e) => eprintln!("[清理] taskkill PID {} 执行失败：{}", pid, e),
     }
@@ -149,7 +162,7 @@ pub(crate) fn is_dangerous(command: &str) -> Option<&'static str> {
     None
 }
 
-/// 按 shell 连接符切分命令段（只在 ASCII 分隔符处切，UTF-8 多字节不受影响）
+/// 按 shell 连接符与换行切分命令段（只在 ASCII 分隔符处切，UTF-8 多字节不受影响）
 fn split_segments(command: &str) -> Vec<&str> {
     let mut segs = Vec::new();
     let bytes = command.as_bytes();
@@ -157,10 +170,12 @@ fn split_segments(command: &str) -> Vec<&str> {
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
-        if c == b'&' || c == b'|' || c == b';' {
+        if c == b'&' || c == b'|' || c == b';' || c == b'\n' || c == b'\r' {
             segs.push(&command[start..i]);
-            // && 与 || 是单个连接符
-            if (c == b'&' || c == b'|') && i + 1 < bytes.len() && bytes[i + 1] == c {
+            // && / || / \r\n 视作单个连接符
+            if ((c == b'&' || c == b'|') && i + 1 < bytes.len() && bytes[i + 1] == c)
+                || (c == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n')
+            {
                 i += 2;
             } else {
                 i += 1;
@@ -174,29 +189,68 @@ fn split_segments(command: &str) -> Vec<&str> {
     segs
 }
 
+/// 展开 Windows 连写斜杠开关（如 `/s/q` → `["/s", "/q"]`、`/f/im` → `["/f", "/im"]`）
+fn expand_win_flags(args: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for &a in args {
+        if a.starts_with('/') && a[1..].contains('/') && !a.to_ascii_lowercase().starts_with("/w:") {
+            let parts: Vec<&str> = a.split('/').filter(|p| !p.is_empty()).collect();
+            if !parts.is_empty()
+                && parts
+                    .iter()
+                    .all(|p| p.len() <= 3 && p.chars().all(|c| c.is_ascii_alphanumeric()))
+            {
+                for p in parts {
+                    out.push(format!("/{}", p));
+                }
+                continue;
+            }
+        }
+        out.push(a.to_string());
+    }
+    out
+}
+
+/// PowerShell 递归删除开关判定（支持 `-Recurse` / `-r` 等缩写前缀）
+fn ps_has_recurse(args: &[&str]) -> bool {
+    args.iter().any(|a| {
+        let l = a.to_ascii_lowercase();
+        l == "-r" || l == "-rec" || l.starts_with("-recurse")
+    })
+}
+
 /// 单段命令判定：首词（去目录/扩展名）→ 危险程序 + 参数组合规则
 fn segment_dangerous(segment: &str) -> Option<&'static str> {
-    let seg = segment.trim().trim_start_matches('@').trim();
+    let seg = segment
+        .trim()
+        .trim_start_matches(['@', '('])
+        .trim_end_matches(')')
+        .trim();
     if seg.is_empty() {
         return None;
     }
     let (first, rest) = split_first_token(seg);
     let prog = program_name(first);
     let args: Vec<&str> = rest.split_whitespace().collect();
+    let win_args = expand_win_flags(&args);
     match prog.as_str() {
-        // rm：递归 + 强制组合（-rf / -fr / -r -f / --recursive --force）
-        "rm" => rm_recursive_force(&args).then_some("递归强制删除"),
-        // rd / rmdir：带 /s 递归删除
-        "rd" | "rmdir" => args
+        // rm：Unix `-rf` 组合，或 PowerShell `rm -Recurse`
+        "rm" => (rm_recursive_force(&args) || ps_has_recurse(&args)).then_some("递归强制删除"),
+        // PowerShell Remove-Item / ri
+        "remove-item" | "ri" => ps_has_recurse(&args).then_some("递归删除目录/文件"),
+        // rd / rmdir：带 /s（含 /s/q 连写）或 -r/-Recurse 递归删除
+        "rd" | "rmdir" => (win_args
             .iter()
-            .any(|a| a.eq_ignore_ascii_case("/s") || *a == "-r" || *a == "--recursive")
-            .then_some("递归删除目录"),
-        // del / erase：/f /s /q 三件套
+            .any(|a| a.eq_ignore_ascii_case("/s") || a == "-r" || a == "--recursive")
+            || ps_has_recurse(&args))
+        .then_some("递归删除目录"),
+        // del / erase：递归静默删除（/s + /q 或 /s + /f）或 PowerShell -Recurse
         "del" | "erase" => {
-            let has = |flag: &str| args.iter().any(|a| a.eq_ignore_ascii_case(flag));
-            (has("/f") && has("/s") && has("/q")).then_some("强制删除")
+            let has = |flag: &str| win_args.iter().any(|a| a.eq_ignore_ascii_case(flag));
+            ((has("/s") && (has("/q") || has("/f"))) || ps_has_recurse(&args))
+                .then_some("递归强制删除")
         }
-        "format" => Some("格式化磁盘"),
+        "format" | "format-volume" | "clear-disk" => Some("格式化/清空磁盘"),
         s if s.starts_with("mkfs") => Some("格式化文件系统"),
         // reg：delete / add 子命令（query/save 等只读子命令放行）
         "reg" => match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
@@ -204,17 +258,21 @@ fn segment_dangerous(segment: &str) -> Option<&'static str> {
             Some("add") => Some("写注册表"),
             _ => None,
         },
-        "shutdown" => Some("关机/重启"),
-        "taskkill" => args.iter().any(|a| a.eq_ignore_ascii_case("/f")).then_some("强制结束进程"),
+        "shutdown" | "stop-computer" | "restart-computer" => Some("关机/重启"),
+        "taskkill" => win_args
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("/f"))
+            .then_some("强制结束进程"),
         "diskpart" => Some("磁盘分区"),
         // cipher：/w（含 /w:<目录>）擦除磁盘数据
-        "cipher" => args
+        "cipher" => win_args
             .iter()
             .any(|a| {
                 let l = a.to_ascii_lowercase();
                 l == "/w" || l.starts_with("/w:")
             })
             .then_some("擦除磁盘数据"),
+        "iex" | "invoke-expression" => Some("动态执行任意脚本"),
         // powershell / pwsh：编码执行脚本；-Command 内层递归
         "powershell" | "pwsh" => {
             if args.iter().any(|a| {
@@ -226,7 +284,7 @@ fn segment_dangerous(segment: &str) -> Option<&'static str> {
                 recurse_after_flag(rest, &["-command", "-c"])
             }
         }
-        // cmd /C、bash -c 等：取内层脚本递归解析
+        // cmd /C、bash -c 等：取内层脚本递归判定
         "cmd" => recurse_after_flag(rest, &["/c", "/k"]),
         "bash" | "sh" | "zsh" => recurse_after_flag(rest, &["-c"]),
         _ => None,
@@ -247,7 +305,7 @@ fn recurse_after_flag(rest: &str, flags: &[&str]) -> Option<&'static str> {
     None
 }
 
-/// 在小写串中找独立词边界出现的旗标位置
+/// 在小写串中找独立词边界出现的旗标位置（兼容 Windows `cmd /c"..."` 紧邻引号/括号写法）
 fn find_flag(hay_lower: &str, flag: &str) -> Option<usize> {
     let bytes = hay_lower.as_bytes();
     let mut from = 0;
@@ -255,7 +313,10 @@ fn find_flag(hay_lower: &str, flag: &str) -> Option<usize> {
         let idx = from + rel;
         let after = idx + flag.len();
         let before_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
-        let after_ok = after >= bytes.len() || bytes[after].is_ascii_whitespace();
+        let after_ok = after >= bytes.len()
+            || bytes[after].is_ascii_whitespace()
+            || bytes[after] == b'"'
+            || bytes[after] == b'(';
         if before_ok && after_ok {
             return Some(idx);
         }
@@ -324,6 +385,91 @@ fn program_name(token: &str) -> String {
 
 // ---------------- 流式对话 ----------------
 
+/// 清洗、合并连续同角色消息（Anthropic 严格要求 user/assistant 交替），并按协议编码图片块。
+fn build_provider_history(messages: &[AgentMessage], anthropic: bool) -> Vec<Value> {
+    // 1) 过滤空消息并合并连续同角色消息
+    let mut merged: Vec<AgentMessage> = Vec::new();
+    for m in messages.iter().filter(|m| {
+        (m.role == "user" || m.role == "assistant")
+            && (!m.content.trim().is_empty() || !m.images.is_empty())
+    }) {
+        if let Some(last) = merged.last_mut() {
+            if last.role == m.role {
+                if !m.content.trim().is_empty() {
+                    if !last.content.trim().is_empty() {
+                        last.content.push_str("\n\n");
+                    }
+                    last.content.push_str(&m.content);
+                }
+                last.images.extend(m.images.iter().cloned());
+                continue;
+            }
+        }
+        merged.push(m.clone());
+    }
+
+    // 2) 转换为 Anthropic 或 OpenAI 兼容 JSON（无图片保持纯字符串 content，兼容所有中转与本地模型）
+    merged
+        .into_iter()
+        .map(|m| {
+            if m.images.is_empty() {
+                return json!({ "role": m.role, "content": m.content });
+            }
+            if anthropic {
+                let mut blocks: Vec<Value> = Vec::with_capacity(m.images.len() + 1);
+                for img in &m.images {
+                    let mime = if img.mime.trim().is_empty() {
+                        "image/png"
+                    } else {
+                        img.mime.trim()
+                    };
+                    if !img.data.trim().is_empty() {
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": mime,
+                                "data": img.data.trim(),
+                            }
+                        }));
+                    }
+                }
+                let txt = if m.content.trim().is_empty() {
+                    "请查看附带的图片并结合上下文回答。"
+                } else {
+                    m.content.as_str()
+                };
+                blocks.push(json!({ "type": "text", "text": txt }));
+                json!({ "role": m.role, "content": blocks })
+            } else {
+                let mut parts: Vec<Value> = Vec::with_capacity(m.images.len() + 1);
+                let txt = if m.content.trim().is_empty() {
+                    "请查看附带的图片并结合上下文回答。"
+                } else {
+                    m.content.as_str()
+                };
+                parts.push(json!({ "type": "text", "text": txt }));
+                for img in &m.images {
+                    let mime = if img.mime.trim().is_empty() {
+                        "image/png"
+                    } else {
+                        img.mime.trim()
+                    };
+                    if !img.data.trim().is_empty() {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{};base64,{}", mime, img.data.trim())
+                            }
+                        }));
+                    }
+                }
+                json!({ "role": m.role, "content": parts })
+            }
+        })
+        .collect()
+}
+
 /// 发起流式对话：立即返回流 id；增量经 `agent-delta`、完成经 `agent-done`、失败经 `agent-error` 推送
 #[tauri::command]
 pub fn agent_chat_stream(
@@ -332,18 +478,16 @@ pub fn agent_chat_stream(
     system: String,
 ) -> Result<u64, String> {
     let settings = config::load_settings(&app);
-    if settings.ai_api_key.trim().is_empty() {
-        return Err("未配置 AI API Key，请到 设置 → AI 中填写".into());
+    // 开启本地模型（Ollama / llama.cpp）时不依赖云端 API Key
+    if !settings.local_llm_enabled && settings.ai_api_key.trim().is_empty() {
+        return Err("未配置 AI API Key，请到 设置 → AI 中填写（或启用本地模型）".into());
     }
     let id = STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
     insert_cancel(id, cancel.clone());
 
-    let history: Vec<Value> = messages
-        .iter()
-        .filter(|m| m.role == "user" || m.role == "assistant")
-        .map(|m| json!({ "role": m.role, "content": m.content }))
-        .collect();
+    let anthropic = !settings.local_llm_enabled && settings.ai_provider == "anthropic";
+    let history = build_provider_history(&messages, anthropic);
     std::thread::spawn(move || {
         let result = stream_chat_inner(&app, &settings, &history, &system, &cancel, id);
         remove_cancel(id);
@@ -373,10 +517,7 @@ fn stream_chat_inner(
     cancel: &AtomicBool,
     stream_id: u64,
 ) -> Result<String, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .map_err(|e| format!("HTTP 客户端创建失败：{}", e))?;
+    let client = super::ai::http_client_long()?;
 
     // B7-B 档：本地模型端点（Ollama / llama.cpp 等 OpenAI 兼容服务）。
     // 做法是**在进入分派前把 base/model/key 整体换成本地值**，而不是新写一条分支 ——
@@ -406,11 +547,7 @@ fn stream_chat_inner(
     };
 
     let (url, headers, body) = if anthropic {
-        let url = if base.ends_with("/v1") {
-            format!("{}/messages", base)
-        } else {
-            format!("{}/v1/messages", base)
-        };
+        let url = super::ai::api_endpoint(&base, "messages");
         let mut body = json!({
             "model": model,
             "max_tokens": 8192,
@@ -429,11 +566,7 @@ fn stream_chat_inner(
             body,
         )
     } else {
-        let url = if base.ends_with("/v1") {
-            format!("{}/chat/completions", base)
-        } else {
-            format!("{}/v1/chat/completions", base)
-        };
+        let url = super::ai::api_endpoint(&base, "chat/completions");
         let mut messages = vec![json!({ "role": "system", "content": system })];
         messages.extend_from_slice(history);
         let body = json!({
@@ -469,17 +602,28 @@ fn stream_chat_inner(
         return Err(format!("AI 服务返回 {}：{}", status.as_u16(), msg));
     }
 
-    // SSE 逐行读取，逐段推送增量
+    // SSE 逐行读取，同时透传思考过程（thinking_delta / reasoning_content）与正文增量，
+    // 按字符量（24 字）或时间窗（32ms）自适应推送，兼顾推理模型首字反馈与低 IPC 开销
     let reader = BufReader::new(resp);
     let mut full = String::new();
     let mut buf = String::new();
+    let mut thinking_full = String::new();
+    let mut thinking_buf = String::new();
+    let mut last_emit = std::time::Instant::now();
+    let mut last_think_emit = std::time::Instant::now();
+    let emit_interval = std::time::Duration::from_millis(32);
     for line in reader.lines() {
         if cancel.load(Ordering::Relaxed) {
             return Err("已取消".into());
         }
         let line = match line {
             Ok(l) => l,
-            Err(_) => break,
+            Err(e) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("已取消".into());
+                }
+                return Err(format!("流式连接中断：{}", e));
+            }
         };
         let data = match line.strip_prefix("data:") {
             Some(d) => d.trim().to_string(),
@@ -492,42 +636,90 @@ fn stream_chat_inner(
             Ok(v) => v,
             Err(_) => continue, // 心跳或非 JSON 行
         };
-        let delta = if anthropic {
-            // content_block_delta: {"delta":{"type":"text_delta","text":"..."}}
-            if v.get("type").and_then(|t| t.as_str()) == Some("content_block_delta") {
-                v.get("delta")
-                    .and_then(|d| d.get("text"))
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_string()
-            } else {
-                String::new()
+        // 流中错误帧检测（Anthropic type=error 或兼容中转 error 对象）
+        if v.get("type").and_then(|t| t.as_str()) == Some("error") || v.get("error").is_some() {
+            let err_msg = v
+                .get("error")
+                .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+                .unwrap_or("服务端流式返回异常");
+            return Err(format!("AI 流式异常：{}", err_msg));
+        }
+        let (delta, thinking) = extract_sse_deltas(&v, anthropic);
+        if !thinking.is_empty() {
+            thinking_full.push_str(thinking);
+            thinking_buf.push_str(thinking);
+            if thinking_buf.chars().count() >= 24 || last_think_emit.elapsed() >= emit_interval {
+                last_think_emit = std::time::Instant::now();
+                let _ = app.emit(
+                    "agent-thinking",
+                    AgentEvent {
+                        id: stream_id,
+                        text: std::mem::take(&mut thinking_buf),
+                    },
+                );
             }
-        } else {
-            v.get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("delta"))
-                .and_then(|d| d.get("content"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("")
-                .to_string()
-        };
+        }
         if delta.is_empty() {
             continue;
         }
-        full.push_str(&delta);
-        buf.push_str(&delta);
-        if buf.chars().count() >= 24 {
+        if !thinking_buf.is_empty() {
+            let _ = app.emit(
+                "agent-thinking",
+                AgentEvent {
+                    id: stream_id,
+                    text: std::mem::take(&mut thinking_buf),
+                },
+            );
+        }
+        full.push_str(delta);
+        buf.push_str(delta);
+        if buf.chars().count() >= 24 || last_emit.elapsed() >= emit_interval {
+            last_emit = std::time::Instant::now();
             let _ = app.emit("agent-delta", AgentEvent { id: stream_id, text: std::mem::take(&mut buf) });
         }
+    }
+    if !thinking_buf.is_empty() {
+        let _ = app.emit("agent-thinking", AgentEvent { id: stream_id, text: thinking_buf });
     }
     if !buf.is_empty() {
         let _ = app.emit("agent-delta", AgentEvent { id: stream_id, text: buf });
     }
     if full.is_empty() {
+        if !thinking_full.is_empty() {
+            return Err("模型思考过程较长，达到了单次输出上限而未输出正文；可简化问题、拆分步骤或切换快速模型重试".into());
+        }
         return Err("AI 返回内容为空（流中断或被安全策略拦截）".into());
     }
     Ok(full)
+}
+
+/// 从单帧 SSE JSON 中提取 `(正文增量, 思考过程增量)`：
+/// 兼容 Anthropic `text_delta`/`thinking_delta` 与 OpenAI `content`/`reasoning_content`/`reasoning`
+fn extract_sse_deltas<'a>(v: &'a Value, anthropic: bool) -> (&'a str, &'a str) {
+    if anthropic {
+        if v.get("type").and_then(|t| t.as_str()) == Some("content_block_delta") {
+            let d = v.get("delta");
+            let text = d.and_then(|x| x.get("text")).and_then(|t| t.as_str()).unwrap_or("");
+            let thinking = d
+                .and_then(|x| x.get("thinking"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            (text, thinking)
+        } else {
+            ("", "")
+        }
+    } else {
+        let d = v
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("delta"));
+        let text = d.and_then(|x| x.get("content")).and_then(|c| c.as_str()).unwrap_or("");
+        let thinking = d
+            .and_then(|x| x.get("reasoning_content").or_else(|| x.get("reasoning")))
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        (text, thinking)
+    }
 }
 
 // ---------------- 命令执行 ----------------
@@ -554,7 +746,8 @@ pub async fn agent_run_command(
     let bg_app = app.clone();
     let (root, env) = tauri::async_runtime::spawn_blocking(move || {
         let settings = config::load_settings(&bg_app);
-        (root, toolchain::build_env(&settings))
+        let env = toolchain::build_env_for_workspace(&settings, Some(&root));
+        (root, env)
     })
     .await
     .map_err(|e| format!("后台任务异常：{}", e))?;
@@ -587,6 +780,29 @@ pub(crate) fn spawn_streaming(
     id
 }
 
+/// 构造系统 Shell 命令：
+/// - Windows：通过 `raw_arg` 传入 `cmd /S /C "<command>"`，避免 `Command::arg` 把命令内的 `"`
+///   转义为 `\"`（`cmd.exe` 不识别 `\"` 转义，会把字面量 `\"` 原样传给 `mvn.cmd` 等子进程，
+///   导致 `POM file "\"...\"" does not exist`）。配合 `/S`，cmd 恒定只剥离最外层一对引号，
+///   内层带引号路径（如 `-f "a b/pom.xml"`、带空格的 `mvn.cmd` 路径、`&&` 串接）全部保真。
+/// - 非 Windows：`sh -c <command>`。
+pub(crate) fn build_shell_command(command: &str) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = crate::toolchain::hidden_new("cmd");
+        let trimmed = command.trim();
+        cmd.arg("/S").arg("/C").raw_arg(format!("\"{}\"", trimmed));
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = crate::toolchain::hidden_new("sh");
+        cmd.args(["-c", command]);
+        cmd
+    }
+}
+
 /// 与 [`spawn_streaming`] 同上，但额外回传 pid（长驻进程需要在 UI 上显示）。
 pub(crate) fn spawn_streaming_detached(
     app: AppHandle,
@@ -594,8 +810,7 @@ pub(crate) fn spawn_streaming_detached(
     cwd: std::path::PathBuf,
     env: Vec<(String, String)>,
 ) -> (u32, u32) {
-    let mut cmd = crate::toolchain::hidden_new("cmd");
-    cmd.args(["/C", &command]);
+    let cmd = build_shell_command(&command);
     spawn_detached_with(app, cmd, cwd, env)
 }
 
@@ -655,24 +870,37 @@ fn spawn_detached_with(
         insert_pid(id, pid);
         // spawn 已完成，pid 立刻可用（不等进程退出）
         let _ = tx.send(pid);
-        // 两个读线程：stdout / stderr
+        // 两个读线程：stdout / stderr（按字节读行并兼容 GBK/CP_ACP，避免 Windows 非 UTF-8 输出导致断流与 BrokenPipe）
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let mut reader_count = 0usize;
         if let Some(out) = child.stdout.take() {
+            reader_count += 1;
             let app2 = app.clone();
+            let dtx = done_tx.clone();
             std::thread::spawn(move || {
-                for line in BufReader::new(out).lines().map_while(|l| l.ok()) {
-                    let _ = app2.emit("console-output", ConsoleLine { id, line, stderr: false });
-                }
+                pump_pipe_lines(out, &app2, id, false);
+                let _ = dtx.send(());
             });
         }
         if let Some(err) = child.stderr.take() {
+            reader_count += 1;
             let app2 = app.clone();
+            let dtx = done_tx.clone();
             std::thread::spawn(move || {
-                for line in BufReader::new(err).lines().map_while(|l| l.ok()) {
-                    let _ = app2.emit("console-output", ConsoleLine { id, line, stderr: true });
-                }
+                pump_pipe_lines(err, &app2, id, true);
+                let _ = dtx.send(());
             });
         }
+        drop(done_tx);
         let status = child.wait();
+        // 等待读线程刷完尾部报错输出再发 console-exit；限定短超时防孙进程继承句柄导致永久卡住
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        for _ in 0..reader_count {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if done_rx.recv_timeout(rem).is_err() {
+                break;
+            }
+        }
         remove_pid(id);
         let _ = app.emit(
             "console-exit",
@@ -682,6 +910,26 @@ fn spawn_detached_with(
     // rx.recv 只等到「spawn 完成」这一刻（毫秒级），拿不到 pid 时回落 0
     let pid = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or(0);
     (id, pid)
+}
+
+/// 逐行按字节读取管道并做 UTF-8 / ANSI(GBK) 双栈解码，绝不因非 UTF-8 字节退出读循环
+fn pump_pipe_lines<R: std::io::Read>(pipe: R, app: &AppHandle, id: u32, stderr: bool) {
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::with_capacity(512);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let line = crate::toolchain::decode_console_bytes(&buf);
+                let _ = app.emit("console-output", ConsoleLine { id, line, stderr });
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 /// 列出当前仍在运行的命令（B1：UI 恢复用 —— 重开面板后也知道项目还活着）。
@@ -714,14 +962,16 @@ pub struct RunningProc {
     pub alive: bool,
 }
 
-/// 探测进程是否存活：Windows 用 OpenProcess，非 Windows 退化为 kill(pid, 0) 语义不可得 → 保守认为存活。
+/// 探测进程是否存活：Windows 用 OpenProcess + GetExitCodeProcess(STILL_ACTIVE=259)，避免已退出但句柄未释放的假阳性。
 fn process_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
-        // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, STILL_ACTIVE = 259
         const QUERY_LIMITED: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
         extern "system" {
             fn OpenProcess(dw: u32, b: i32, pid: u32) -> isize;
+            fn GetExitCodeProcess(h: isize, code: *mut u32) -> i32;
             fn CloseHandle(h: isize) -> i32;
         }
         unsafe {
@@ -729,8 +979,10 @@ fn process_alive(pid: u32) -> bool {
             if h == 0 {
                 return false;
             }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut exit_code);
             CloseHandle(h);
-            true
+            ok != 0 && exit_code == STILL_ACTIVE
         }
     }
     #[cfg(not(windows))]
@@ -872,7 +1124,46 @@ pub fn diff_preview(
 
 #[cfg(test)]
 mod tests {
-    use super::{insert_pid, is_dangerous, kill_all_tracked_with, pid_of};
+    use super::{
+        build_provider_history, build_shell_command, extract_sse_deltas, insert_pid, is_dangerous,
+        kill_all_tracked_with, pid_of, AgentImage, AgentMessage,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn multimodal_history_encodes_openai_and_anthropic() {
+        let msgs = vec![
+            AgentMessage {
+                role: "user".into(),
+                content: "看下这张报错图".into(),
+                images: vec![AgentImage {
+                    name: "err.png".into(),
+                    mime: "image/png".into(),
+                    data: "AAAA".into(),
+                }],
+            },
+            AgentMessage {
+                role: "assistant".into(),
+                content: "收到".into(),
+                images: vec![],
+            },
+        ];
+        let oai = build_provider_history(&msgs, false);
+        assert_eq!(oai.len(), 2);
+        assert_eq!(oai[0]["content"][0]["type"], "text");
+        assert_eq!(
+            oai[0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+        assert_eq!(oai[1]["content"], "收到");
+
+        let ant = build_provider_history(&msgs, true);
+        assert_eq!(ant[0]["content"][0]["type"], "image");
+        assert_eq!(ant[0]["content"][0]["source"]["media_type"], "image/png");
+        assert_eq!(ant[0]["content"][0]["source"]["data"], "AAAA");
+        assert_eq!(ant[0]["content"][1]["type"], "text");
+        assert_eq!(ant[1]["content"], "收到");
+    }
 
     #[test]
     fn dangerous_commands_blocked() {
@@ -893,9 +1184,16 @@ mod tests {
         assert!(is_dangerous("cipher /w:C:\\secure").is_some());
         assert!(is_dangerous("powershell -enc SQBFAFgA").is_some());
         assert!(is_dangerous("powershell -EncodedCommand SQBFAFgA").is_some());
-        // 多段命令逐段检查、内层脚本递归
+        // 多段命令逐段检查、内层脚本递归、Windows 连写斜杠与 PowerShell 变体
         assert!(is_dangerous("echo ok && rm -rf /").is_some());
         assert!(is_dangerous("cmd /c del /f /s /q C:\\temp").is_some());
+        assert!(is_dangerous("cmd /c\"del /s/q C:\\temp\"").is_some());
+        assert!(is_dangerous("rd /s/q build").is_some());
+        assert!(is_dangerous("del /s /q .").is_some());
+        assert!(is_dangerous("taskkill /f/im java.exe").is_some());
+        assert!(is_dangerous("(rm -rf /)").is_some());
+        assert!(is_dangerous("echo ok\nrm -rf /").is_some());
+        assert!(is_dangerous("powershell -c \"Remove-Item -Recurse -Force build\"").is_some());
         assert!(is_dangerous("bash -c \"rm -rf /\"").is_some());
     }
 
@@ -934,5 +1232,71 @@ mod tests {
         let mut again = Vec::new();
         kill_all_tracked_with(|pid| again.push(pid));
         assert!(again.is_empty());
+    }
+
+    /// 回归测试：Windows 下命令含双引号（如 `mvn -q -B compile -f "code/.../pom.xml"`、
+    /// 带空格路径、&& 串接）不得被转义为字面量 `\"` 传给批处理脚本
+    #[cfg(windows)]
+    #[test]
+    fn build_shell_command_preserves_quotes_on_windows() {
+        let dir = std::env::temp_dir().join(format!("easyide-cmd-{}", uuid::Uuid::new_v4()));
+        let spaced = dir.join("sub dir");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let bat = spaced.join("fake_mvn.cmd");
+        std::fs::write(&bat, b"@echo off\r\necho ARGS=[%*]\r\n").unwrap();
+
+        // 1) 带引号的 -f 参数（热部署典型命令）
+        let line1 = format!(
+            "\"{}\" -q -B compile -f \"code/epointbhcs-parent/epointbhcs-action/pom.xml\"",
+            bat.display()
+        );
+        let out1 = build_shell_command(&line1).output().unwrap();
+        assert!(out1.status.success(), "stderr: {}", String::from_utf8_lossy(&out1.stderr));
+        let s1 = String::from_utf8_lossy(&out1.stdout);
+        assert!(
+            s1.contains(r#"ARGS=[-q -B compile -f "code/epointbhcs-parent/epointbhcs-action/pom.xml"]"#),
+            "unexpected stdout: {}",
+            s1
+        );
+        assert!(!s1.contains(r#"\""#), "escaped quote leaked into argv: {}", s1);
+
+        // 2) 带空格路径的 && 串接（多包前置 install && 主目标）
+        let line2 = format!(
+            "\"{}\" -f \"a b/pom.xml\" install && \"{}\" tomcat7:run",
+            bat.display(),
+            bat.display()
+        );
+        let out2 = build_shell_command(&line2).output().unwrap();
+        assert!(out2.status.success(), "stderr: {}", String::from_utf8_lossy(&out2.stderr));
+        let s2 = String::from_utf8_lossy(&out2.stdout);
+        assert!(s2.contains(r#"ARGS=[-f "a b/pom.xml" install]"#), "stdout: {}", s2);
+        assert!(s2.contains("ARGS=[tomcat7:run]"), "stdout: {}", s2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_sse_deltas_handles_thinking_and_content() {
+        let anth_think = json!({
+            "type": "content_block_delta",
+            "delta": {"type": "thinking_delta", "thinking": "先分析需求"}
+        });
+        assert_eq!(extract_sse_deltas(&anth_think, true), ("", "先分析需求"));
+
+        let anth_text = json!({
+            "type": "content_block_delta",
+            "delta": {"type": "text_delta", "text": "最终答复"}
+        });
+        assert_eq!(extract_sse_deltas(&anth_text, true), ("最终答复", ""));
+
+        let oai_think = json!({
+            "choices": [{"delta": {"content": null, "reasoning_content": "逐步推导"}}]
+        });
+        assert_eq!(extract_sse_deltas(&oai_think, false), ("", "逐步推导"));
+
+        let oai_text = json!({
+            "choices": [{"delta": {"content": "OK", "reasoning_content": null}}]
+        });
+        assert_eq!(extract_sse_deltas(&oai_text, false), ("OK", ""));
     }
 }

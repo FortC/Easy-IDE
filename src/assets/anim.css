@@ -211,7 +211,8 @@
 [data-motion="reduced"] *,
 [data-motion="reduced"] *::before,
 [data-motion="reduced"] *::after {
-  transition-duration: var(--dur-instant) linear !important;
+  transition-duration: var(--dur-instant) !important;
+  transition-timing-function: linear !important;
   transition-property: opacity, background-color, color, border-color !important;
   animation-duration: var(--dur-instant) !important;
   animation-iteration-count: 1 !important;
@@ -235,13 +236,6 @@
 [data-motion="off"] *::after {
   transition: none !important;
   animation: none !important;
-}
-
-/* 主题切换：View Transitions 全窗口 crossfade（一次合成器快照，无逐元素过渡开销） */
-::view-transition-old(root),
-::view-transition-new(root) {
-  animation-duration: var(--dur-base);
-  animation-timing-function: var(--anim-ease-out);
 }
 
 /* 拖拽调宽时禁用一切过渡，保证 100% 跟手。

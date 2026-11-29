@@ -25,6 +25,9 @@ pub struct PomRef {
     pub group_id: String,
     pub artifact_id: String,
     pub version: String,
+    /// `<parent><relativePath>` 原文：`None` 表示未声明（Maven 默认 `../pom.xml`），`Some("")` 表示显式置空
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -66,6 +69,8 @@ pub struct PomInfo {
     pub managed: Vec<PomDep>,
     /// <build><plugins>
     pub plugins: Vec<PomPlugin>,
+    /// <profiles><profile><id>
+    pub profiles: Vec<String>,
     /// 相对工作区根的路径（前端展示与跳转用，不能只用 artifactId —— 多模块会重名）
     pub rel_path: String,
     /// 解析失败原因（有值说明降级了）
@@ -74,6 +79,7 @@ pub struct PomInfo {
 
 impl PomInfo {
     /// `groupId:artifactId`
+    #[allow(dead_code)]
     pub fn ga(&self) -> String {
         if self.group_id.is_empty() {
             self.artifact_id.clone()
@@ -86,6 +92,19 @@ impl PomInfo {
         self.plugins
             .iter()
             .any(|p| p.artifact_id.contains("spring-boot-maven-plugin"))
+    }
+    /// 是否配置了 tomcat7 / tomcat 插件
+    pub fn has_tomcat_plugin(&self) -> bool {
+        self.plugins.iter().any(|p| {
+            let a = p.artifact_id.to_ascii_lowercase();
+            a.contains("tomcat7-maven-plugin") || a.contains("tomcat-maven-plugin")
+        })
+    }
+    /// 是否配置了 jetty 插件
+    pub fn has_jetty_plugin(&self) -> bool {
+        self.plugins
+            .iter()
+            .any(|p| p.artifact_id.to_ascii_lowercase().contains("jetty-maven-plugin"))
     }
 }
 
@@ -125,6 +144,7 @@ pub fn parse_pom(path: &Path, rel: &str) -> PomInfo {
         group_id: text_of(p, "groupId"),
         artifact_id: text_of(p, "artifactId"),
         version: text_of(p, "version"),
+        relative_path: child(p, "relativePath").map(|n| n.text().unwrap_or("").trim().to_string()),
     });
 
     let mut info = PomInfo {
@@ -179,6 +199,31 @@ pub fn parse_pom(path: &Path, rel: &str) -> PomInfo {
                     artifact_id: text_of(p, "artifactId"),
                     version: text_of(p, "version"),
                 });
+            }
+        }
+    }
+    if let Some(profs) = child(root, "profiles") {
+        for p in profs.children().filter(|n| n.is_element()) {
+            if p.tag_name().name() != "profile" {
+                continue;
+            }
+            let id = text_of(p, "id");
+            if !id.is_empty() && !info.profiles.contains(&id) {
+                info.profiles.push(id);
+            }
+            // 同时收集写在 <profiles><profile><modules> 下的聚合子模块
+            if let Some(pmods) = child(p, "modules") {
+                for n in pmods.children().filter(|n| n.is_element()) {
+                    if info.modules.len() >= MAX_MODULES {
+                        break;
+                    }
+                    if n.tag_name().name() == "module" {
+                        let v = n.text().unwrap_or("").trim().to_string();
+                        if !v.is_empty() && !info.modules.contains(&v) {
+                            info.modules.push(v);
+                        }
+                    }
+                }
             }
         }
     }
@@ -340,85 +385,507 @@ pub struct ModuleNode {
     /// dependencyManagement 条数
     pub managed_count: usize,
     pub is_boot_app: bool,
+    /// 含 tomcat7 / tomcat 插件
+    pub has_tomcat: bool,
+    /// 含 jetty 插件
+    pub has_jetty: bool,
+    /// 该 pom 声明的 <profiles><profile><id>
+    pub profiles: Vec<String>,
+    /// 该 pom 声明的 <build><plugins>
+    pub plugins: Vec<PomPlugin>,
     /// 自身是否解析失败
     pub error: String,
 }
 
-/// 递归解析聚合工程结构。
-///
-/// 与 `project_model::collect_submodules` 的区别（那边是给配方预填用的浅层扫描）：
-///  - 沿 `<modules>` **声明**下钻，不是「任意子目录里有 pom 就算模块」
-///  - 校验每个声明路径确实存在 pom.xml，不存在则跳过（旧实现会收脏数据）
-///  - 保留 `parent` / `depth`，前端才能画出真正的层级（原来只有扁平列表，树形信息全丢）
-pub fn scan_module_tree(root: &Path) -> Vec<ModuleNode> {
-    let mut out = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    walk(root, root, None, 0, &mut out, &mut seen);
-    out
+fn is_skip_scan_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "target" | "node_modules" | "dist" | "build" | "out" | "src" | "lib" | "libs" | "assets" | "logs"
+        )
 }
 
-fn walk(
-    root: &Path,
-    dir: &Path,
-    parent_rel: Option<String>,
-    depth: usize,
-    out: &mut Vec<ModuleNode>,
-    seen: &mut Vec<String>,
-) {
-    if depth > MAX_DEPTH || out.len() > 400 {
-        return;
-    }
-    let pom = dir.join("pom.xml");
-    if !pom.is_file() {
-        return;
-    }
+/// 把工作区相对路径归一成 `ModuleNode::rel_path` 约定（根为 `"."`，其余 `/` 分隔）
+fn norm_rel_key(root: &Path, dir: &Path) -> String {
     let rel = dir
         .strip_prefix(root)
         .unwrap_or(Path::new(""))
         .to_string_lossy()
         .replace('\\', "/");
-    let rel = if rel.is_empty() { ".".to_string() } else { rel };
-    // 同一 pom 被多个父声明（模块路径写重叠）时只解析一次
-    if seen.contains(&rel) {
-        return;
-    }
-    seen.push(rel.clone());
-
-    let info = parse_pom(&pom, &rel);
-    // groupId 缺省继承 parent（聚合 pom 常见只写 artifactId）
-    let group_id = if info.group_id.is_empty() {
-        info.parent.as_ref().map(|p| p.group_id.clone()).unwrap_or_default()
+    if rel.is_empty() {
+        ".".to_string()
     } else {
-        info.group_id.clone()
-    };
+        rel
+    }
+}
 
-    out.push(ModuleNode {
-        rel_path: rel.clone(),
-        group_id,
-        artifact_id: info.artifact_id.clone(),
-        version: info.version.clone(),
-        packaging: info.packaging.clone(),
-        parent: parent_rel.clone(),
-        depth,
-        module_count: info.modules.len(),
-        dep_count: info.dependencies.len(),
-        managed_count: info.managed.len(),
-        is_boot_app: info.is_boot_app(),
-        error: info.error.clone(),
-    });
+fn dir_from_rel(root: &Path, rel: &str) -> PathBuf {
+    if rel.is_empty() || rel == "." {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    }
+}
 
-    for m in &info.modules {
-        // 声明可能是 `../other`（少见但合法），规范化后再拼
-        let child_dir = if m.starts_with("..") {
-            dir.join(m)
+/// 检查将 `child` 挂到 `candidate_parent` 下是否会形成环
+fn would_cycle(
+    parent_map: &HashMap<String, String>,
+    child: &str,
+    candidate_parent: &str,
+) -> bool {
+    if child == candidate_parent {
+        return true;
+    }
+    let mut cur = candidate_parent;
+    let mut hops = 0;
+    while let Some(p) = parent_map.get(cur) {
+        if p == child {
+            return true;
+        }
+        cur = p.as_str();
+        hops += 1;
+        if hops > 64 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 有效 groupId（自身省略时从 `<parent>` 继承）
+fn effective_group(info: &PomInfo) -> &str {
+    if !info.group_id.is_empty() {
+        &info.group_id
+    } else {
+        info.parent
+            .as_ref()
+            .map(|p| p.group_id.as_str())
+            .unwrap_or("")
+    }
+}
+
+/// 计算两条相对路径共享的前导目录段数（多分支/多目录存在同名 parent 时优先选最近者）
+fn common_prefix_segments(a: &str, b: &str) -> usize {
+    if a == "." || b == "." {
+        return 0;
+    }
+    a.split('/')
+        .zip(b.split('/'))
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// 提取 SVN 常见分支桶（trunk / branches/<name> / tags/<name>），避免跨分支误关联 `<parent>`
+fn branch_bucket(rel: &str) -> Option<String> {
+    let segs: Vec<&str> = rel.split('/').collect();
+    for (i, s) in segs.iter().enumerate() {
+        if *s == "trunk" {
+            return Some(segs[..=i].join("/"));
+        }
+        if (*s == "branches" || *s == "tags") && i + 1 < segs.len() {
+            return Some(segs[..=i + 1].join("/"));
+        }
+    }
+    None
+}
+
+/// 把 `<parent><relativePath>` 规范成目标目录相对路径（去掉末尾 `/pom.xml` 或 `pom.xml`）
+fn parent_rel_dir_hint(raw: &str) -> String {
+    let norm = raw.trim().replace('\\', "/");
+    if norm == "pom.xml" {
+        ".".to_string()
+    } else if let Some(stripped) = norm.strip_suffix("/pom.xml") {
+        if stripped.is_empty() {
+            ".".to_string()
         } else {
-            dir.join(m)
+            stripped.to_string()
+        }
+    } else {
+        norm
+    }
+}
+
+/// 递归解析工作区 Maven 模块层级树（对标 IDEA Maven 工具窗）：
+/// 1) 全量发现工作区内所有 `pom.xml`（兼容根聚合、多层级嵌套目录如 `code/trunk/...`、`../sibling` 同级模块）；
+/// 2) 按三层优先级构建父子关系（不受目录字母顺序影响）：
+///    - 优先一：显式 `<modules>`（含 `<profiles>/<profile>/<modules>`）声明；
+///    - 优先二：显式 `<parent>`（`<relativePath>` 指向或工作区内同分支 `packaging=pom` 坐标匹配）；
+///    - 优先三：目录包含兜底（最近祖先目录存在 `packaging=pom` 的 `pom.xml`）；
+/// 3) DFS 先序输出，保证父节点紧邻其子节点且 `parent` / `depth` 严格准确。
+pub fn scan_module_tree(root: &Path) -> Vec<ModuleNode> {
+    use std::collections::BTreeMap;
+
+    let discovered = scan_all_workspace_poms(root);
+    let mut poms: BTreeMap<String, PomInfo> = BTreeMap::new();
+    for (_rel_raw, info) in discovered {
+        let key = if info.rel_path.is_empty() {
+            ".".to_string()
+        } else {
+            info.rel_path.clone()
         };
-        if !child_dir.join("pom.xml").is_file() {
+        poms.entry(key).or_insert(info);
+    }
+    if poms.is_empty() {
+        return Vec::new();
+    }
+
+    let mut parent_map: HashMap<String, String> = HashMap::new();
+    let mut module_order: HashMap<String, Vec<String>> = HashMap::new();
+
+    // 优先一：显式 <modules> 聚合关系（无论子目录在字母序上是否先于父目录，都能正确建边）
+    for (parent_rel, info) in &poms {
+        let base_dir = dir_from_rel(root, parent_rel);
+        for m in &info.modules {
+            let Some(child_dir) = normalize_within_root(root, &base_dir, m) else {
+                continue;
+            };
+            let child_rel = norm_rel_key(root, &child_dir);
+            if !poms.contains_key(&child_rel) || child_rel == *parent_rel {
+                continue;
+            }
+            let ord = module_order.entry(parent_rel.clone()).or_default();
+            if !ord.contains(&child_rel) {
+                ord.push(child_rel.clone());
+            }
+            if !parent_map.contains_key(&child_rel)
+                && !would_cycle(&parent_map, &child_rel, parent_rel)
+            {
+                parent_map.insert(child_rel, parent_rel.clone());
+            }
+        }
+    }
+
+    // 优先二：显式 <parent> 引用（先走 relativePath / 默认 ../pom.xml，再按工作区 pom 坐标匹配）
+    let all_keys: Vec<String> = poms.keys().cloned().collect();
+    for rel in &all_keys {
+        if parent_map.contains_key(rel) {
             continue;
         }
-        walk(root, &child_dir, Some(rel.clone()), depth + 1, out, seen);
+        let info = &poms[rel];
+        let Some(pref) = &info.parent else {
+            continue;
+        };
+        let base_dir = dir_from_rel(root, rel);
+
+        // 2a) <relativePath>（未声明时 Maven 默认 ../pom.xml；显式写空 <relativePath/> 则跳过本地相对探测）
+        let rel_candidate = match pref.relative_path.as_deref() {
+            Some("") => None,
+            Some(explicit) => {
+                let hint = parent_rel_dir_hint(explicit);
+                normalize_within_root(root, &base_dir, &hint)
+                    .map(|d| norm_rel_key(root, &d))
+                    .filter(|cand| poms.contains_key(cand))
+            }
+            None => normalize_within_root(root, &base_dir, "..")
+                .map(|d| norm_rel_key(root, &d))
+                .filter(|cand| {
+                    poms.get(cand)
+                        .map(|p| {
+                            !pref.artifact_id.is_empty() && p.artifact_id == pref.artifact_id
+                        })
+                        .unwrap_or(false)
+                }),
+        };
+
+        if let Some(cand) = rel_candidate {
+            if !would_cycle(&parent_map, rel, &cand) {
+                parent_map.insert(rel.clone(), cand);
+                continue;
+            }
+        }
+
+        // 2b) 跨目录坐标匹配（如 szjs_common/szjs-custom-parent 与 szjs_saaspt_parent/szjs-custom-action）
+        if !pref.artifact_id.is_empty() {
+            let my_bucket = branch_bucket(rel);
+            let mut best: Option<(usize, usize, String)> = None;
+            for (cand_rel, cand_info) in &poms {
+                if cand_rel == rel || cand_info.artifact_id != pref.artifact_id {
+                    continue;
+                }
+                if cand_info.packaging != "pom" && cand_info.modules.is_empty() {
+                    continue;
+                }
+                let cg = effective_group(cand_info);
+                if !pref.group_id.is_empty() && !cg.is_empty() && cg != pref.group_id {
+                    continue;
+                }
+                let cand_bucket = branch_bucket(cand_rel);
+                if my_bucket.is_some() && cand_bucket.is_some() && my_bucket != cand_bucket {
+                    continue;
+                }
+                if would_cycle(&parent_map, rel, cand_rel) {
+                    continue;
+                }
+                let score = common_prefix_segments(rel, cand_rel);
+                let depth_len = cand_rel.len();
+                let replace = match &best {
+                    None => true,
+                    Some((bs, bd, br)) => {
+                        score > *bs || (score == *bs && (depth_len < *bd || (depth_len == *bd && cand_rel < br)))
+                    }
+                };
+                if replace {
+                    best = Some((score, depth_len, cand_rel.clone()));
+                }
+            }
+            if let Some((_, _, cand)) = best {
+                parent_map.insert(rel.clone(), cand);
+            }
+        }
     }
+
+    // 优先三：目录包含兜底（父目录自身是 packaging=pom 但未把子目录写进 <modules>）
+    for rel in &all_keys {
+        if parent_map.contains_key(rel) || rel == "." {
+            continue;
+        }
+        let mut parts: Vec<&str> = rel.split('/').collect();
+        while parts.len() > 1 {
+            parts.pop();
+            let anc = parts.join("/");
+            if let Some(anc_info) = poms.get(&anc) {
+                if anc_info.packaging == "pom" && !would_cycle(&parent_map, rel, &anc) {
+                    parent_map.insert(rel.clone(), anc);
+                    break;
+                }
+            }
+        }
+        if !parent_map.contains_key(rel) {
+            if let Some(root_info) = poms.get(".") {
+                if root_info.packaging == "pom" && !would_cycle(&parent_map, rel, ".") {
+                    parent_map.insert(rel.clone(), ".".to_string());
+                }
+            }
+        }
+    }
+
+    // 构建子节点映射并按「<modules> 声明顺序优先 + artifactId 字典序」排序
+    let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
+    for (child, parent) in &parent_map {
+        children_map
+            .entry(parent.clone())
+            .or_default()
+            .push(child.clone());
+    }
+    for (parent, kids) in children_map.iter_mut() {
+        let declared = module_order.get(parent);
+        kids.sort_by(|a, b| {
+            let pos_a = declared
+                .and_then(|v| v.iter().position(|x| x == a))
+                .unwrap_or(usize::MAX);
+            let pos_b = declared
+                .and_then(|v| v.iter().position(|x| x == b))
+                .unwrap_or(usize::MAX);
+            pos_a
+                .cmp(&pos_b)
+                .then_with(|| {
+                    poms[a]
+                        .artifact_id
+                        .to_ascii_lowercase()
+                        .cmp(&poms[b].artifact_id.to_ascii_lowercase())
+                })
+                .then_with(|| a.cmp(b))
+        });
+    }
+
+    // 顶层根模块排序：工作区根 `.` 优先，其余按 artifactId 字典序（对标 IDEA Maven 工具窗）
+    let mut roots: Vec<String> = all_keys
+        .into_iter()
+        .filter(|k| !parent_map.contains_key(k))
+        .collect();
+    roots.sort_by(|a, b| {
+        (a != ".")
+            .cmp(&(b != "."))
+            .then_with(|| {
+                poms[a]
+                    .artifact_id
+                    .to_ascii_lowercase()
+                    .cmp(&poms[b].artifact_id.to_ascii_lowercase())
+            })
+            .then_with(|| a.cmp(b))
+    });
+
+    fn emit_dfs(
+        rel: &str,
+        parent_rel: Option<String>,
+        depth: usize,
+        inherited_group: &str,
+        inherited_version: &str,
+        poms: &BTreeMap<String, PomInfo>,
+        children_map: &HashMap<String, Vec<String>>,
+        out: &mut Vec<ModuleNode>,
+    ) {
+        if depth > MAX_DEPTH || out.len() >= 400 {
+            return;
+        }
+        let Some(info) = poms.get(rel) else {
+            return;
+        };
+        let group_id = if !info.group_id.is_empty() {
+            info.group_id.clone()
+        } else if let Some(pg) = info.parent.as_ref().map(|p| p.group_id.as_str()).filter(|s| !s.is_empty()) {
+            pg.to_string()
+        } else {
+            inherited_group.to_string()
+        };
+        let version = if !info.version.is_empty() {
+            info.version.clone()
+        } else if let Some(pv) = info.parent.as_ref().map(|p| p.version.as_str()).filter(|s| !s.is_empty()) {
+            pv.to_string()
+        } else {
+            inherited_version.to_string()
+        };
+        let kids = children_map.get(rel).map(Vec::as_slice).unwrap_or(&[]);
+        out.push(ModuleNode {
+            rel_path: rel.to_string(),
+            group_id: group_id.clone(),
+            artifact_id: info.artifact_id.clone(),
+            version: version.clone(),
+            packaging: info.packaging.clone(),
+            parent: parent_rel,
+            depth,
+            module_count: kids.len().max(info.modules.len()),
+            dep_count: info.dependencies.len(),
+            managed_count: info.managed.len(),
+            is_boot_app: info.is_boot_app(),
+            has_tomcat: info.has_tomcat_plugin(),
+            has_jetty: info.has_jetty_plugin(),
+            profiles: info.profiles.clone(),
+            plugins: info.plugins.clone(),
+            error: info.error.clone(),
+        });
+        for child in kids {
+            emit_dfs(
+                child,
+                Some(rel.to_string()),
+                depth + 1,
+                &group_id,
+                &version,
+                poms,
+                children_map,
+                out,
+            );
+        }
+    }
+
+    let mut out = Vec::with_capacity(poms.len());
+    for r in roots {
+        emit_dfs(&r, None, 0, "", "", &poms, &children_map, &mut out);
+    }
+    out
+}
+
+/// 全量扫描工作区内所有 Maven 模块（同时覆盖 `<modules>` 聚合树与独立平级/嵌套多包目录），
+/// 供运行配置目录自动识别、Maven 模块层级树与「解析工作区工件」跨包依赖匹配使用。
+pub fn scan_all_workspace_poms(root: &Path) -> Vec<(String, PomInfo)> {
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut out: Vec<(String, PomInfo)> = Vec::new();
+
+    fn visit_dir(
+        root: &Path,
+        dir: &Path,
+        depth: usize,
+        seen: &mut std::collections::HashSet<String>,
+        out: &mut Vec<(String, PomInfo)>,
+    ) {
+        if depth > 5 || out.len() >= 200 {
+            return;
+        }
+        let pom = dir.join("pom.xml");
+        if pom.is_file() {
+            let rel_raw = dir
+                .strip_prefix(root)
+                .unwrap_or(Path::new(""))
+                .to_string_lossy()
+                .replace('\\', "/");
+            if seen.insert(rel_raw.clone()) {
+                let info = parse_pom(&pom, if rel_raw.is_empty() { "." } else { &rel_raw });
+                let mods = info.modules.clone();
+                let parent_rel = info
+                    .parent
+                    .as_ref()
+                    .and_then(|p| p.relative_path.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .map(parent_rel_dir_hint);
+                out.push((rel_raw, info));
+                // 显式沿 <modules> 展开（可识别 ../sibling 形式的同级多包）
+                for m in mods {
+                    if let Some(child_dir) = normalize_within_root(root, dir, &m) {
+                        if child_dir.join("pom.xml").is_file() {
+                            visit_dir(root, &child_dir, depth + 1, seen, out);
+                        }
+                    }
+                }
+                // 同时跟踪显式 <parent><relativePath> 指向的工作区内父 pom
+                if let Some(pr) = parent_rel {
+                    if let Some(parent_dir) = normalize_within_root(root, dir, &pr) {
+                        if parent_dir.join("pom.xml").is_file() {
+                            visit_dir(root, &parent_dir, depth + 1, seen, out);
+                        }
+                    }
+                }
+            }
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut subdirs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| !is_skip_scan_dir(s))
+                        .unwrap_or(false)
+            })
+            .collect();
+        subdirs.sort();
+        for sd in subdirs {
+            visit_dir(root, &sd, depth + 1, seen, out);
+        }
+    }
+
+    visit_dir(root, root, 0, &mut seen, &mut out);
+    out
+}
+
+/// 解析子模块目录并做词法归一 + 工作区边界校验（支持工作区内的 `../sibling`，拦截越过 `root` 的路径逃逸）
+fn normalize_within_root(root: &Path, base: &Path, sub: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let sub_norm = sub.trim().replace('\\', "/");
+    if sub_norm.is_empty() || Path::new(&sub_norm).is_absolute() {
+        return None;
+    }
+    let mut rel_parts: Vec<std::ffi::OsString> = base
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    for c in Path::new(&sub_norm).components() {
+        match c {
+            Component::CurDir => {}
+            Component::Normal(s) => rel_parts.push(s.to_os_string()),
+            Component::ParentDir => {
+                // 栈已空说明试图跳出工作区根 root，直接拒绝
+                rel_parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let mut joined = root.to_path_buf();
+    for p in rel_parts {
+        joined.push(p);
+    }
+    if let (Ok(rc), Ok(jc)) = (std::fs::canonicalize(root), std::fs::canonicalize(&joined)) {
+        if !jc.starts_with(&rc) {
+            return None;
+        }
+    }
+    Some(joined)
 }
 
 /// 某个模块的完整依赖明细（含继承自 dependencyManagement 的版本）
@@ -458,6 +925,7 @@ pub fn module_dependencies(root: &Path, rel: &str) -> Vec<PomDep> {
 }
 
 /// 找某个 artifactId 对应的模块路径（前端「跳到模块」用）
+#[allow(dead_code)]
 pub fn find_module(root: &Path, artifact: &str) -> Option<PathBuf> {
     scan_module_tree(root)
         .into_iter()
@@ -661,6 +1129,120 @@ mod tests {
         </project>"#);
         let p = parse_pom(&root.join("pom.xml"), ".");
         assert_eq!(p.artifact_id, "app", "带命名空间的 pom 也应能解析");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn scans_profiles_and_plugins_on_module_node() {
+        let root = tmp();
+        w(&root, "", r#"<project>
+          <groupId>com.demo</groupId><artifactId>web</artifactId><version>1.0</version>
+          <packaging>war</packaging>
+          <profiles>
+            <profile><id>dev</id></profile>
+            <profile><id>prod</id></profile>
+          </profiles>
+          <build><plugins>
+            <plugin>
+              <groupId>org.apache.tomcat.maven</groupId>
+              <artifactId>tomcat7-maven-plugin</artifactId>
+              <version>2.2</version>
+            </plugin>
+          </plugins></build>
+        </project>"#);
+        let tree = scan_module_tree(&root);
+        assert_eq!(tree.len(), 1);
+        assert!(tree[0].has_tomcat);
+        assert_eq!(tree[0].profiles, vec!["dev".to_string(), "prod".to_string()]);
+        assert_eq!(tree[0].plugins.len(), 1);
+        assert_eq!(tree[0].plugins[0].artifact_id, "tomcat7-maven-plugin");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn links_parent_hierarchy_across_nested_and_sibling_dirs() {
+        let root = tmp();
+        // 模拟深层 SVN trunk 结构：父 pom 位于兄弟目录且字母序靠后，子模块位于 szjs_saaspt_parent 下
+        w(
+            &root,
+            "code/trunk/szjs_saaspt_parent/szjs-custom-action",
+            r#"<project>
+              <parent><groupId>com.szjs</groupId><artifactId>szjs-custom-parent</artifactId><version>1.0</version></parent>
+              <artifactId>szjs-custom-action</artifactId>
+            </project>"#,
+        );
+        w(
+            &root,
+            "code/trunk/szjs_saaspt_parent/szjs-custom-api",
+            r#"<project>
+              <parent><groupId>com.szjs</groupId><artifactId>szjs-custom-parent</artifactId><version>1.0</version></parent>
+              <artifactId>szjs-custom-api</artifactId>
+            </project>"#,
+        );
+        w(
+            &root,
+            "code/trunk/szjs_common/szjs-custom-parent",
+            r#"<project>
+              <groupId>com.szjs</groupId>
+              <artifactId>szjs-custom-parent</artifactId>
+              <version>1.0</version>
+              <packaging>pom</packaging>
+            </project>"#,
+        );
+        w(
+            &root,
+            "code/trunk/szjs_saaspt_web/EpointSAASPT",
+            r#"<project>
+              <groupId>com.epoint</groupId>
+              <artifactId>EpointSAASPT</artifactId>
+              <version>1.0</version>
+              <packaging>war</packaging>
+            </project>"#,
+        );
+
+        let tree = scan_module_tree(&root);
+        assert_eq!(tree.len(), 4);
+        let parent = tree.iter().find(|m| m.artifact_id == "szjs-custom-parent").unwrap();
+        let action = tree.iter().find(|m| m.artifact_id == "szjs-custom-action").unwrap();
+        let api = tree.iter().find(|m| m.artifact_id == "szjs-custom-api").unwrap();
+        let web = tree.iter().find(|m| m.artifact_id == "EpointSAASPT").unwrap();
+
+        assert_eq!(parent.depth, 0);
+        assert_eq!(parent.parent, None);
+        assert_eq!(action.depth, 1);
+        assert_eq!(action.parent.as_deref(), Some("code/trunk/szjs_common/szjs-custom-parent"));
+        assert_eq!(api.depth, 1);
+        assert_eq!(api.parent.as_deref(), Some("code/trunk/szjs_common/szjs-custom-parent"));
+        assert_eq!(web.depth, 0);
+        assert_eq!(web.parent, None);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn links_sibling_modules_regardless_of_alphabetical_order() {
+        let root = tmp();
+        w(
+            &root,
+            "a-child",
+            r#"<project><groupId>com.demo</groupId><artifactId>a-child</artifactId><version>1.0</version></project>"#,
+        );
+        w(
+            &root,
+            "z-parent",
+            r#"<project>
+              <groupId>com.demo</groupId><artifactId>z-parent</artifactId><version>1.0</version>
+              <packaging>pom</packaging>
+              <modules><module>../a-child</module></modules>
+            </project>"#,
+        );
+        let tree = scan_module_tree(&root);
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree[0].artifact_id, "z-parent");
+        assert_eq!(tree[0].depth, 0);
+        assert_eq!(tree[1].artifact_id, "a-child");
+        assert_eq!(tree[1].depth, 1);
+        assert_eq!(tree[1].parent.as_deref(), Some("z-parent"));
         std::fs::remove_dir_all(&root).ok();
     }
 }

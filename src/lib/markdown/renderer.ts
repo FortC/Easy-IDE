@@ -89,11 +89,32 @@ export function slugify(text: string): string {
   );
 }
 
-/** 行内标题解析（大纲面板用） */
+export { isNoiseTag } from "./tagFilter";
+
+/** 行内标题解析（大纲面板用，跳过围栏代码块避免 shell/python `# 注释` 误入大纲） */
 export function parseHeadings(text: string): { level: number; text: string; line: number }[] {
   const { body, bodyStartLine } = stripFrontmatter(text);
   const out: { level: number; text: string; line: number }[] = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
   body.split("\n").forEach((line, i) => {
+    const trimmed = line.replace(/^[ \t>]+/, "");
+    const f = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    if (f) {
+      const marker = f[1];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        return;
+      }
+      if (marker[0] === fenceChar && marker.length >= fenceLen && f[2].trim() === "") {
+        inFence = false;
+        return;
+      }
+    }
+    if (inFence) return;
     const m = /^ {0,3}(#{1,6})[ \t]+(\S.*)$/.exec(line);
     if (m) {
       out.push({

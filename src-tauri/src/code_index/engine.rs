@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-pub const CODE_CACHE_VERSION: u32 = 1;
+pub const CODE_CACHE_VERSION: u32 = 2;
 
 /// 符号提取的文件大小上限（过大的生成文件不值得解析）
 const MAX_SYMBOL_FILE_SIZE: u64 = 2 * 1024 * 1024;
@@ -45,7 +45,7 @@ fn is_text_file(name: &str) -> bool {
             | "tsx" | "mts" | "py" | "c" | "h" | "cpp" | "hpp" | "cc" | "cxx" | "html" | "htm"
             | "vue" | "svelte" | "css" | "scss" | "less" | "sql" | "yml" | "yaml" | "toml"
             | "properties" | "ini" | "conf" | "cfg" | "sh" | "bash" | "zsh" | "txt" | "log"
-            | "gradle" | "kts" | "bat" | "cmd" | "csv"
+            | "gradle" | "kt" | "kts" | "rs" | "go" | "bat" | "cmd" | "csv"
     )
 }
 
@@ -64,7 +64,7 @@ fn mtime_of(meta: &std::fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct CodeIndexEngine {
     /// 工作区全部文本文件：rel path -> 条目（Ctrl+P 与全文搜索的候选集）
     pub files: BTreeMap<String, CodeFileEntry>,
@@ -212,13 +212,7 @@ impl CodeIndexEngine {
             symbols: self.symbols.values().cloned().collect(),
         };
         if let Ok(json) = serde_json::to_string(&cache) {
-            if let Some(parent) = cache_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let tmp = cache_path.with_extension("tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, cache_path);
-            }
+            crate::config::atomic_write(cache_path, json.as_bytes());
         }
     }
 
@@ -355,25 +349,28 @@ impl CodeIndexEngine {
     }
 }
 
-/// 词边界包含：query 出现在 camelHump 或 _/$ 分词边界之后（如 "service" 命中 "UserService"）
-/// name 为原始大小写，name_lower 为其小写形式，q 已小写
+/// 词边界包含：query 出现在 camelHump 或 _/$ 分词边界之后（如 "service" 命中 "UserService"）。
+/// 按字符粒度比对并推进游标，杜绝中文/UTF-8 多字节标识符在字节切片时触发 char boundary panic。
 fn word_boundary_contains(name: &str, name_lower: &str, q: &str) -> bool {
     if q.is_empty() {
         return false;
     }
-    let orig = name.as_bytes();
+    let orig_chars: Vec<char> = name.chars().collect();
     let mut start = 0;
     while let Some(pos) = name_lower[start..].find(q) {
         let at = start + pos;
-        let boundary_before = at == 0
-            || orig.get(at - 1) == Some(&b'_')
-            || orig.get(at - 1) == Some(&b'$')
-            || (orig.get(at - 1).is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-                && orig.get(at).is_some_and(|c| c.is_ascii_uppercase()));
+        let char_idx = name_lower[..at].chars().count();
+        let boundary_before = char_idx == 0
+            || matches!(orig_chars.get(char_idx.wrapping_sub(1)), Some('_' | '$'))
+            || (orig_chars
+                .get(char_idx.wrapping_sub(1))
+                .is_some_and(|c| c.is_lowercase() || c.is_ascii_digit())
+                && orig_chars.get(char_idx).is_some_and(|c| c.is_uppercase()));
         if boundary_before {
             return true;
         }
-        start = at + 1;
+        let step = name_lower[at..].chars().next().map_or(1, char::len_utf8);
+        start = at + step;
     }
     false
 }
@@ -382,6 +379,7 @@ fn word_boundary_contains(name: &str, name_lower: &str, q: &str) -> bool {
 /// 支持两种直觉：
 ///   - 连续片段优先：`gt` 命中 `getTitle` 优于命中 `g`…`a`…`t` 的长名
 ///   - 首字母优先：`gt` 命中 `getTitle` 的 g+t（驼峰缩写）优于中间的 t+g
+///
 /// 分数按「跳字符号数 + 首字符惩罚 + 总跨度惩罚」合成，无外部依赖。
 fn fuzzy_score(name_lower: &str, q: &str) -> Option<u32> {
     if q.is_empty() || q.len() > name_lower.len() {
@@ -543,6 +541,13 @@ mod tests {
         let at_start = fuzzy_score("gettitle", "get").unwrap();
         let at_middle = fuzzy_score("agetitle", "get").unwrap();
         assert!(at_start < at_middle, "start={at_start} middle={at_middle}");
+    }
+
+    #[test]
+    fn word_boundary_handles_multibyte_cjk_without_panic() {
+        assert!(!word_boundary_contains("用户服务", "用户服务", "户"));
+        assert!(word_boundary_contains("用户_服务", "用户_服务", "服务"));
+        assert!(word_boundary_contains("UserService", "userservice", "service"));
     }
 
     #[test]

@@ -19,14 +19,53 @@
       </span>
       <div class="cs-actions">
         <template v-if="ui.consoleTab === 'output'">
+          <!-- IDEA 风格轻量日志过滤 + 只看报错 -->
+          <div class="cs-filter">
+            <Icon name="search" :size="11" class="cs-filter-ic" />
+            <input
+              ref="filterInput"
+              v-model="filterRaw"
+              type="text"
+              class="cs-filter-in"
+              :placeholder="t('cs.filterPh')"
+              @keydown.esc="filterRaw = ''"
+            />
+            <button v-if="filterRaw" class="cs-filter-x" @click="filterRaw = ''">
+              <Icon name="x" :size="10" />
+            </button>
+          </div>
+          <button
+            class="cs-tool-btn"
+            :class="{ 'is-active': onlyErrors }"
+            :title="t('cs.onlyErr')"
+            @click="onlyErrors = !onlyErrors"
+          >
+            <Icon name="alert-triangle" :size="13" />
+          </button>
+          <button
+            class="cs-tool-btn"
+            :title="t('cs.copyOut')"
+            @click="copySmart"
+          >
+            <Icon name="copy" :size="13" />
+          </button>
+          <button
+            v-if="hasAnyError"
+            class="cs-tool-btn is-ai"
+            :title="t('cs.askAi')"
+            @click="askAiAboutError()"
+          >
+            <Icon name="zap" :size="13" />
+          </button>
           <button
             v-for="r in consoleStore.running"
             :key="r.id"
-            class="emd-btn cs-kill"
-            :title="t('cs.kill')"
-            @click="consoleStore.kill(r.id)"
+            class="cs-tool-btn is-kill"
+            :title="`${t('cs.kill')}：${r.label || r.command}`"
+            :aria-label="`${t('cs.kill')}：${r.label || r.command}`"
+            @click="confirmKillRun(r.id, r.label || r.command)"
           >
-            <Icon name="square" :size="11" /> {{ shortCmd(r.command) }}
+            <Icon name="square" :size="12" />
           </button>
           <button class="cs-tool-btn" :title="t('cs.clear')" @click="consoleStore.clear()">
             <Icon name="eraser" :size="13" />
@@ -56,20 +95,33 @@
       </div>
     </div>
 
-    <!-- 输出视图：行数可能上万，走虚拟滚动只渲染可视区（见 lib/useVirtualList.ts） -->
+    <!-- 输出视图：虚拟滚动 + 自由划选复制 + 水平滚动 + Java/TS 堆栈点击跳转 + 右键菜单 -->
     <div v-show="ui.consoleTab === 'output'" class="cs-body cs-virtual">
       <div v-if="consoleStore.runs.length === 0" class="cs-empty">{{ t("cs.empty") }}</div>
+      <div v-else-if="outputRows.length === 0" class="cs-empty">{{ t("cs.noMatch") }}</div>
       <template v-else>
-        <div ref="bodyEl" class="cs-vp" @scroll="onOutputScroll">
+        <div
+          ref="bodyEl"
+          class="cs-vp"
+          tabindex="0"
+          @scroll="onOutputScroll"
+          @mousedown="onVpMouseDown"
+          @keydown="onVpKeyDown"
+        >
           <!-- 行高探针：不可见但参与布局，用于实测行高 -->
           <span ref="lineProbe" class="cs-line cs-probe" aria-hidden="true">0</span>
           <div class="cs-vp-inner" :style="{ height: vl.totalH.value + 'px' }">
             <div class="cs-vp-win" :style="{ transform: `translateY(${vl.offsetY.value}px)` }">
               <div
-                v-for="row in visibleRows"
+                v-for="(row, vi) in visibleRows"
                 :key="row.key"
                 class="cs-line"
-                :class="{ 'is-err': row.err, 'is-head': row.head }"
+                :class="{
+                  'is-err': row.lvl === 'err',
+                  'is-warn': row.lvl === 'warn',
+                  'is-head': row.head,
+                }"
+                @contextmenu.prevent="openCtx($event, vl.start.value + vi)"
               >
                 <template v-if="row.head">
                   <span class="cs-status" :class="'is-' + row.status">{{ statusLabel(row.status ?? 'running') }}</span>
@@ -78,13 +130,24 @@
                     exit {{ row.code }}
                   </span>
                 </template>
-                <template v-else>{{ row.text }}</template>
+                <template v-else>
+                  <template v-if="row.link">
+                    <span>{{ row.link.before }}</span>
+                    <span
+                      class="cs-link"
+                      :title="`${row.link.file}:${row.link.line}`"
+                      @click="onStackLinkClick(row.link.file, row.link.line)"
+                    >{{ row.link.match }}</span>
+                    <span>{{ row.link.after }}</span>
+                  </template>
+                  <template v-else>{{ row.text }}</template>
+                </template>
               </div>
             </div>
           </div>
         </div>
         <button
-          v-show="atBottom"
+          v-show="!atBottom"
           class="cs-jump-bottom"
           :title="t('cs.jumpBottom')"
           @click="jumpToBottom"
@@ -94,13 +157,26 @@
       </template>
     </div>
 
-    <!-- 问题视图：从运行输出中抽取诊断行，点击定位到编辑器 -->
-    <div v-show="ui.consoleTab === 'problems'" class="cs-body">
+    <!-- 问题视图：从运行输出中增量抽取诊断行，支持自由划选复制与点击跳转 -->
+    <div v-show="ui.consoleTab === 'problems'" class="cs-body cs-problems">
       <div v-if="problems.length === 0" class="cs-empty">{{ t("cs.noProblems") }}</div>
-      <div v-for="(p, i) in problems" :key="i" class="cs-problem">
+      <div
+        v-for="(p, i) in problems"
+        :key="i"
+        class="cs-problem"
+        :class="{ 'is-clickable': !!p.file }"
+        @click="onProblemClick(p)"
+      >
         <Icon name="alert-triangle" :size="12" class="cs-problem-icon" />
-        <span class="cs-problem-loc" v-if="p.loc">{{ p.loc }}</span>
+        <span v-if="p.loc" class="cs-problem-loc">{{ p.loc }}</span>
         <span class="cs-problem-msg">{{ p.msg }}</span>
+        <button
+          class="cs-problem-copy"
+          :title="t('c.copy')"
+          @click.stop="copyText(p.loc ? `${p.loc} ${p.msg}` : p.msg, 1)"
+        >
+          <Icon name="copy" :size="11" />
+        </button>
       </div>
     </div>
 
@@ -108,34 +184,106 @@
     <div v-show="ui.consoleTab === 'terminal'" class="cs-term-body">
       <div ref="termHost" class="cs-term-host" />
     </div>
+
+    <!-- 输出区右键菜单（对标 IDEA：复制选中 / 复制当前行 / 复制报错堆栈 / 复制全部 / AI 分析） -->
+    <Teleport to="body">
+      <div v-if="ctx.open" class="cs-menu" :style="ctxPos" @mousedown.stop>
+        <button v-if="ctx.selText" class="cs-menu-row" @click="copySelFromCtx">
+          <Icon name="copy" :size="12" /><span>{{ t("cs.copySel") }}</span>
+        </button>
+        <button v-if="ctx.rowIdx >= 0" class="cs-menu-row" @click="copyRowFromCtx">
+          <Icon name="file-text" :size="12" /><span>{{ t("cs.copyLine") }}</span>
+        </button>
+        <button class="cs-menu-row" @click="copyStackFromCtx">
+          <Icon name="alert-triangle" :size="12" /><span>{{ t("cs.copyStack") }}</span>
+        </button>
+        <button class="cs-menu-row" @click="copyAllFromCtx">
+          <Icon name="copy" :size="12" /><span>{{ t("cs.copyAll") }}</span>
+        </button>
+        <div class="cs-menu-sep" />
+        <button class="cs-menu-row is-accent" @click="askAiFromCtx">
+          <Icon name="zap" :size="12" /><span>{{ t("cs.askAi") }}</span>
+        </button>
+        <button class="cs-menu-row" @click="clearFromCtx">
+          <Icon name="eraser" :size="12" /><span>{{ t("cs.clear") }}</span>
+        </button>
+      </div>
+    </Teleport>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import type { Terminal } from "@xterm/xterm";
-import type { FitAddon } from "@xterm/addon-fit";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import type { TermSession } from "../../lib/termHost";
 import Icon from "../common/Icon.vue";
 import BaseTabs from "../common/BaseTabs.vue";
 import { useUiStore } from "../../stores/ui";
-import { useConsoleStore } from "../../stores/console";
+import {
+  classifyLogLevel,
+  useConsoleStore,
+  type ConsoleProblem,
+  type RunStatus,
+} from "../../stores/console";
+import { useEditorStore } from "../../stores/editor";
+import { useVaultStore } from "../../stores/vault";
+import { useSettingsStore } from "../../stores/settings";
 import { api } from "../../ipc/tauri";
 import { useVirtualList } from "../../lib/useVirtualList";
-import type { RunStatus } from "../../stores/console";
 import { t, tf } from "../../i18n";
 
 const ui = useUiStore();
 const consoleStore = useConsoleStore();
+const editor = useEditorStore();
+const vault = useVaultStore();
+const settings = useSettingsStore();
 const height = ref(200);
 const bodyEl = ref<HTMLElement>();
 const termHost = ref<HTMLElement>();
+const filterInput = ref<HTMLInputElement>();
 const termDead = ref(false);
+
+// 日志过滤（80ms 去抖，避免每键重扫数千行）
+const filterRaw = ref("");
+const filterKey = ref("");
+const onlyErrors = ref(false);
+let filterTimer: ReturnType<typeof setTimeout> | null = null;
+watch(filterRaw, (v) => {
+  if (filterTimer) clearTimeout(filterTimer);
+  filterTimer = setTimeout(() => {
+    filterKey.value = v.trim().toLowerCase();
+  }, 80);
+});
 
 /** 控制台页签（问题页签仅代码语境出现） */
 const consoleTab = computed({
   get: () => ui.consoleTab,
   set: (v: string) => (ui.consoleTab = v as typeof ui.consoleTab),
 });
+
+function toRelFile(rawPath: string): string {
+  const norm = rawPath.trim().replace(/\\/g, "/").replace(/^\/([A-Za-z]:\/)/, "$1");
+  const rootNorm = vault.root.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (rootNorm && norm.toLowerCase().startsWith(rootNorm.toLowerCase() + "/")) {
+    return norm.slice(rootNorm.length + 1);
+  }
+  return norm.replace(/^\/+/, "");
+}
+
+/** 增量缓存的问题列表：直接汇总各 run 已缓存的 problems，避免每行输出全量正则重扫 */
+const problems = computed<ConsoleProblem[]>(() => {
+  void consoleStore.rev;
+  const out: ConsoleProblem[] = [];
+  for (const run of consoleStore.runs) {
+    for (const p of run.problems) {
+      out.push(p.file ? { ...p, file: toRelFile(p.file) } : p);
+      if (out.length >= 200) return out;
+    }
+  }
+  return out;
+});
+
+const hasAnyError = computed(() => problems.value.length > 0);
+
 const consoleTabs = computed(() => {
   const items: { key: string; label: string; badge?: number }[] = [
     { key: "output", label: t("cs.tabOutput") },
@@ -147,73 +295,60 @@ const consoleTabs = computed(() => {
   return items;
 });
 
-// xterm 实例（懒加载创建；类型仅用于引用）
-let term: Terminal | null = null;
-let fit: FitAddon | null = null;
-let termId = 0;
-let unOut: (() => void) | null = null;
-let unExit: (() => void) | null = null;
-let ro: ResizeObserver | null = null;
+// 交互终端会话（首次切入「终端」页签时按需懒加载 termHost + xterm）
+let termSession: TermSession | null = null;
+let termCreating = false;
+let unmounted = false;
 
 function statusLabel(s: string): string {
-  return s === "running" ? t("cs.stRunning") : s === "failed" ? t("cs.stFailed") : t("cs.stDone");
+  if (s === "running") return t("cs.stRunning");
+  if (s === "ready") return t("cs.stReady");
+  if (s === "failed") return t("cs.stFailed");
+  if (s === "killed") return t("cs.stKilled");
+  return t("cs.stDone");
 }
 
-function shortCmd(cmd: string): string {
-  return cmd.length > 24 ? cmd.slice(0, 24) + "…" : cmd;
-}
-
-function isErrorLine(line: string): boolean {
-  const l = line.toUpperCase();
-  return l.includes("ERROR") || l.includes("BUILD FAILURE") || l.includes("FATAL");
-}
-
-/**
- * 问题列表：从运行输出中抽取诊断行（编译错误 / 警告）。
- * 兼容 Maven `[ERROR] /path/File.java:[12,5] msg` 与 Gradle `File.java:12: error: msg` 两种格式。
- */
-interface Problem {
-  msg: string;
-  loc: string;
-}
-
-const problems = computed<Problem[]>(() => {
-  const out: Problem[] = [];
-  for (const run of consoleStore.runs) {
-    for (const l of run.lines) {
-      const text = l.line.trim();
-      if (!text) continue;
-      // Maven：...[ERROR] /src/a.java:[12,5] 语法错误
-      const mvn = text.match(/\[(?:ERROR|WARNING)\]\s+(.+?):\[(\d+),(\d+)\]\s+(.*)$/);
-      if (mvn) {
-        out.push({ loc: `${mvn[1].split(/[\\/]/).pop()}:${mvn[2]}`, msg: `${mvn[3].trim()} ${mvn[4]}` });
-        continue;
-      }
-      // Gradle：/src/a.java:12: error: msg
-      const gradle = text.match(/^(.+?\.java):(\d+):?\s*(error|warning)?:?\s*(.*)$/i);
-      if (gradle && /error|warning/i.test(text)) {
-        out.push({ loc: `${gradle[1].split(/[\\/]/).pop()}:${gradle[2]}`, msg: gradle[4].trim() });
-        continue;
-      }
-      // 兜底：含 ERROR/BUILD FAILURE 的行
-      if (isErrorLine(text)) {
-        out.push({ loc: "", msg: text.replace(/^\[?(ERROR|WARNING|FATAL)\]?[:\s]*/i, "").slice(0, 200) });
-      }
-    }
+async function openFileAtLine(file: string, line?: number) {
+  const rel = toRelFile(file);
+  const lineOpt = line && line > 0 ? { line: line - 1 } : null;
+  try {
+    await editor.openNote(rel, lineOpt);
+    ui.view = "editor";
+    return;
+  } catch {
+    /* 按文件名回退检索 */
   }
-  return out.slice(0, 200);
-});
+  const base = rel.split("/").pop() ?? rel;
+  try {
+    const hits = await api.codeFileSearch(base, 8);
+    const hit = hits.find((h) => h.name === base) ?? hits[0];
+    if (hit) {
+      await editor.openNote(hit.path, lineOpt);
+      ui.view = "editor";
+    }
+  } catch {
+    /* 忽略 */
+  }
+}
+
+function onProblemClick(p: ConsoleProblem) {
+  if (window.getSelection()?.toString()) return;
+  if (p.file) void openFileAtLine(p.file, p.line);
+}
+
+function onStackLinkClick(file: string, line: number) {
+  if (window.getSelection()?.toString()) return;
+  void openFileAtLine(file, line);
+}
 
 function startDrag(e: MouseEvent) {
   e.preventDefault();
-  // 从收起态拖出时先展开，否则 height 计算基准不对
   ui.consoleVisible = true;
   const startY = e.clientY;
   const startH = height.value;
-  // 拖拽期间禁掉全局过渡，保证 1:1 跟手（.cs-panel 本身已无 height 过渡，这里防的是子元素 hover）
   document.body.classList.add("is-resizing", "is-row-resizing");
   const onMove = (ev: MouseEvent) => {
-    height.value = Math.min(480, Math.max(120, startH - (ev.clientY - startY)));
+    height.value = Math.min(540, Math.max(120, startH - (ev.clientY - startY)));
   };
   const onUp = () => {
     document.body.classList.remove("is-resizing", "is-row-resizing");
@@ -224,60 +359,110 @@ function startDrag(e: MouseEvent) {
   window.addEventListener("mouseup", onUp);
 }
 
-// ---- 输出虚拟滚动 ----
-/** 懒加载样式的注入器：同一份 CSS 只注入一次 */
-let xtermStyleInjected = false;
-function injectStyle(css: string) {
-  if (xtermStyleInjected) return;
-  xtermStyleInjected = true;
-  const el = document.createElement("style");
-  el.dataset.emd = "xterm";
-  el.textContent = css;
-  document.head.appendChild(el);
+// ---- 输出虚拟滚动 + 可见行堆栈链接解析 ----
+interface StackLink {
+  before: string;
+  match: string;
+  after: string;
+  file: string;
+  line: number;
 }
 
-/** 打平成等高行：每条 run 的「命令头」也是一行，从而整个列表可以统一虚拟化 */
 interface OutputRow {
   key: string;
   text: string;
-  err: boolean;
+  lvl: "err" | "warn" | "normal";
   head?: boolean;
   status?: RunStatus;
   code?: number | null;
+  link?: StackLink | null;
+}
+
+/** 仅对当前可视区 ~25 行解析文件行号链接，零全量开销 */
+const STACK_RE =
+  /\(([A-Za-z0-9_$-]+\.(?:java|kt|groovy|scala)):(\d+)\)|([A-Za-z0-9_./\\-]+\.(?:java|kt|ts|tsx|js|jsx|vue|rs|py)):\[(\d+),\d+\]|([A-Za-z0-9_$-]+\.(?:java|kt|ts|tsx|js|jsx|vue|rs|py)):(\d+)/;
+
+function parseStackLink(text: string): StackLink | null {
+  const m = STACK_RE.exec(text);
+  if (!m) return null;
+  const file = m[1] || m[3] || m[5];
+  const line = Number(m[2] || m[4] || m[6]);
+  if (!file || !line) return null;
+  const idx = m.index;
+  const raw = m[0];
+  return {
+    before: text.slice(0, idx),
+    match: raw,
+    after: text.slice(idx + raw.length),
+    file,
+    line,
+  };
 }
 
 const lineProbe = ref<HTMLElement>();
 
 const outputRows = computed<OutputRow[]>(() => {
+  void consoleStore.rev;
+  const q = filterKey.value;
+  const errOnly = onlyErrors.value;
   const rows: OutputRow[] = [];
   for (const run of consoleStore.runs) {
-    rows.push({
-      key: `${run.id}:head`,
-      text: run.command,
-      err: false,
-      head: true,
-      status: run.status,
-      code: run.code,
-    });
+    const headTitle = run.label ? `${run.label} — ${run.command}` : run.command;
+    if (!q && !errOnly) {
+      rows.push({
+        key: `${run.id}:head`,
+        text: headTitle,
+        lvl: "normal",
+        head: true,
+        status: run.status,
+        code: run.code,
+      });
+    }
     for (let i = 0; i < run.lines.length; i++) {
       const l = run.lines[i];
-      rows.push({ key: `${run.id}:${i}`, text: l.line, err: l.stderr || isErrorLine(l.line) });
+      const lvl = classifyLogLevel(l.line, l.stderr);
+      if (errOnly && lvl !== "err") continue;
+      if (q && !l.line.toLowerCase().includes(q)) continue;
+      rows.push({ key: `${run.id}:${i}`, text: l.line, lvl });
     }
   }
   return rows;
 });
 
 const rowCount = computed(() => outputRows.value.length);
-const vl = useVirtualList(rowCount, lineProbe);
+const vl = useVirtualList(rowCount, lineProbe, { viewport: bodyEl });
 
-const visibleRows = computed(() => outputRows.value.slice(vl.start.value, vl.end.value));
+/** 仅为可视区 ~25 行附加可点击源码跳转信息 */
+const visibleRows = computed(() =>
+  outputRows.value.slice(vl.start.value, vl.end.value).map((r) =>
+    r.head ? r : { ...r, link: parseStackLink(r.text) },
+  ),
+);
 
-/** 是否已贴底：贴底时新输出自动跟随，否则静默累计 */
+/** 划选期间暂停自动滚底，避免新日志打断复制选区 */
 const atBottom = ref(true);
+let isSelecting = false;
+
+function hasConsoleSelection(): boolean {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.toString()) return false;
+  const el = bodyEl.value;
+  return !!(el && sel.anchorNode && el.contains(sel.anchorNode));
+}
+
+function onVpMouseDown() {
+  isSelecting = true;
+}
+function onWinMouseUp() {
+  isSelecting = false;
+}
+
 watch(
   () => rowCount.value,
   () => {
-    if (atBottom.value) void nextTick(() => jumpToBottom());
+    if (atBottom.value && !isSelecting && !hasConsoleSelection()) {
+      void nextTick(() => jumpToBottom());
+    }
   },
 );
 
@@ -288,7 +473,6 @@ function jumpToBottom() {
   el.scrollTop = el.scrollHeight;
 }
 
-/** 滚到底部附近时恢复自动跟随，离开底部则显示「回到底部」按钮 */
 function onOutputScroll() {
   vl.onScroll();
   const el = bodyEl.value;
@@ -296,15 +480,158 @@ function onOutputScroll() {
   atBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
 }
 
-const DEFAULT_H = 200;function resetHeight() {
+// ---- 复制 / 报错堆栈抽取 / AI 诊断 / 右键菜单 ----
+async function copyText(text: string, lineCount?: number) {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    const n = lineCount ?? text.split(/\r?\n/).length;
+    ui.notify(tf("cs.copied", { n }), "success");
+  } catch (e) {
+    ui.notify(String(e), "error");
+  }
+}
+
+function getSelectedConsoleText(): string {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed) return "";
+  const el = bodyEl.value;
+  if (!el || !sel.anchorNode || !el.contains(sel.anchorNode)) return "";
+  return sel.toString();
+}
+
+function copySmart() {
+  const sel = getSelectedConsoleText();
+  if (sel) {
+    void copyText(sel);
+    return;
+  }
+  const text = outputRows.value.map((r) => r.text).join("\n");
+  if (text) void copyText(text, outputRows.value.length);
+}
+
+/** 提取指定行附近的完整报错堆栈块（若未指定则取日志中最后一段错误堆栈） */
+function extractErrorStack(anchorIdx?: number): string {
+  const rows = outputRows.value;
+  if (!rows.length) return "";
+  let idx = typeof anchorIdx === "number" && anchorIdx >= 0 && anchorIdx < rows.length ? anchorIdx : -1;
+  if (idx < 0 || rows[idx].lvl !== "err") {
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].lvl === "err") {
+        idx = i;
+        break;
+      }
+    }
+  }
+  if (idx < 0) return "";
+  let start = idx;
+  while (start > 0 && !rows[start - 1].head) {
+    const prev = rows[start - 1];
+    if (prev.lvl === "err" || /^\S+\s+\d{1,2},\s+\d{4}/.test(prev.text.trim())) {
+      start--;
+      if (idx - start >= 80) break;
+    } else {
+      break;
+    }
+  }
+  let end = idx;
+  while (end + 1 < rows.length && !rows[end + 1].head) {
+    const nxt = rows[end + 1];
+    if (nxt.lvl === "err" || /^\s*(?:at\s+|Caused by:|\.\.\.\s+\d+\s+more)/.test(nxt.text)) {
+      end++;
+      if (end - start >= 120) break;
+    } else {
+      break;
+    }
+  }
+  return rows
+    .slice(start, end + 1)
+    .map((r) => r.text)
+    .join("\n");
+}
+
+async function askAiAboutError(customSnippet?: string) {
+  const snippet = (customSnippet || getSelectedConsoleText() || extractErrorStack() || consoleStore.tail).trim();
+  if (!snippet) {
+    ui.notify(t("cs.noErr"), "info");
+    return;
+  }
+  const { useAgentStore } = await import("../../stores/agent");
+  const agent = useAgentStore();
+  agent.openPanel();
+  const clipped = snippet.length > 4000 ? snippet.slice(-4000) : snippet;
+  await agent.run(`请帮我分析以下控制台报错原因并给出具体修复方案：\n\`\`\`\n${clipped}\n\`\`\``);
+}
+
+function onVpKeyDown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+    e.preventDefault();
+    filterInput.value?.focus();
+    filterInput.value?.select();
+    return;
+  }
+  // 虚拟列表下 Ctrl+A 直接复制全部过滤后日志，避免原生全选漏掉视口外的行
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "c") {
+    e.preventDefault();
+    copySmart();
+  }
+}
+
+const ctx = reactive({ open: false, x: 0, y: 0, rowIdx: -1, selText: "" });
+const ctxPos = computed(() => ({ left: `${ctx.x}px`, top: `${ctx.y}px` }));
+
+function openCtx(e: MouseEvent, rowIdx: number) {
+  const sel = getSelectedConsoleText();
+  ctx.selText = sel;
+  ctx.rowIdx = rowIdx;
+  ctx.x = Math.max(8, Math.min(e.clientX, window.innerWidth - 190));
+  ctx.y = Math.max(8, Math.min(e.clientY, window.innerHeight - 210));
+  ctx.open = true;
+}
+function closeCtx() {
+  ctx.open = false;
+}
+function copySelFromCtx() {
+  const s = ctx.selText;
+  ctx.open = false;
+  if (s) void copyText(s);
+}
+function copyRowFromCtx() {
+  const row = outputRows.value[ctx.rowIdx];
+  ctx.open = false;
+  if (row) void copyText(row.text, 1);
+}
+function copyStackFromCtx() {
+  const idx = ctx.rowIdx;
+  ctx.open = false;
+  const stack = extractErrorStack(idx);
+  if (stack) void copyText(stack);
+  else ui.notify(t("cs.noErr"), "info");
+}
+function copyAllFromCtx() {
+  ctx.open = false;
+  const all = outputRows.value.map((r) => r.text).join("\n");
+  if (all) void copyText(all, outputRows.value.length);
+}
+function askAiFromCtx() {
+  const snippet = ctx.selText || extractErrorStack(ctx.rowIdx);
+  ctx.open = false;
+  void askAiAboutError(snippet);
+}
+function clearFromCtx() {
+  ctx.open = false;
+  consoleStore.clear();
+}
+
+const DEFAULT_H = 200;
+function resetHeight() {
   ui.consoleVisible = true;
   height.value = DEFAULT_H;
 }
 
-/** 键盘调节控制台高度：↑/↓ 每步 10px，Home 复位 */
 function onResizerKey(e: KeyboardEvent) {
   const step = e.shiftKey ? 40 : 10;
-  if (e.key === "ArrowUp") height.value = Math.min(480, height.value + step);
+  if (e.key === "ArrowUp") height.value = Math.min(540, height.value + step);
   else if (e.key === "ArrowDown") height.value = Math.max(120, height.value - step);
   else if (e.key === "Home") height.value = DEFAULT_H;
   else return;
@@ -312,100 +639,104 @@ function onResizerKey(e: KeyboardEvent) {
   ui.consoleVisible = true;
 }
 
-// ---- 终端 ----
+// ---- 终端（按需懒加载） ----
+watch(
+  () => settings.data.theme,
+  (th) => {
+    void nextTick(() => termSession?.setTheme(th));
+  },
+);
+
 async function ensureTerminal() {
-  if (term || !termHost.value) return;
-  const [{ Terminal: T }, { FitAddon: F }] = await Promise.all([
-    import("@xterm/xterm"),
-    import("@xterm/addon-fit"),
-    // xterm 的 CSS 也随终端懒加载：静态 import 会把约 8KB 样式塞进首屏 CSS
-    import("@xterm/xterm/css/xterm.css?inline").then((m) => injectStyle(m.default)),
-  ]);
-  const host = termHost.value;
-  const cs = getComputedStyle(document.documentElement);
-  const v = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
-  const t0 = new T({
-    fontFamily: "JetBrains Mono, Cascadia Code, Consolas, monospace",
-    fontSize: 13,
-    cursorBlink: true,
-    theme: {
-      background: v("--background-primary", "#1e1e1e"),
-      foreground: v("--text-normal", "#dcddde"),
-      cursor: v("--interactive-accent", "#8b6cef"),
-      selectionBackground: v("--selection-background", "#4d5b6e"),
-    },
-  });
-  const f0 = new F();
-  t0.loadAddon(f0);
-  t0.open(host);
-  t0.element?.focus();
-  t0.onData((d) => {
-    if (termId) void api.terminalWrite(termId, d);
-  });
-  term = t0;
-  fit = f0;
-  termDead.value = false;
-  fit.fit();
+  if (termSession || termCreating || !termHost.value) return;
+  termCreating = true;
   try {
-    termId = await api.terminalCreate(t0.cols, t0.rows);
-  } catch (e) {
-    t0.writeln(`\x1b[31m终端创建失败：${String(e)}\x1b[0m`);
-    return;
+    const { mountTerminal } = await import("../../lib/termHost");
+    if (unmounted || !termHost.value) return;
+    termDead.value = false;
+    termSession = await mountTerminal(termHost.value, settings.data.theme, () => {
+      termDead.value = true;
+    });
+  } finally {
+    termCreating = false;
   }
-  ro = new ResizeObserver(() => {
-    if (!fit || !term) return;
-    try {
-      fit.fit();
-      void api.terminalResize(termId, term.cols, term.rows);
-    } catch {
-      /* fit 未就绪时忽略 */
-    }
-  });
-  ro.observe(host);
 }
 
-function killTerm() {
-  if (termId) void api.terminalKill(termId);
+async function confirmKillRun(id: number, name: string) {
+  const ok = await ui.confirm(`确定停止正在运行的进程「${name}」？`, {
+    title: "确认停止进程",
+    danger: true,
+    confirmText: "停止",
+  });
+  if (!ok) return;
+  consoleStore.kill(id);
+  ui.notify(`已停止「${name}」`, "info");
+}
+
+async function killTerm() {
+  if (!termSession || termDead.value) return;
+  const ok = await ui.confirm("确定终止当前终端会话？终端内正在运行的命令将会中断。", {
+    title: "确认终止终端",
+    danger: true,
+    confirmText: "终止",
+  });
+  if (!ok) return;
+  termSession.kill();
+  ui.notify("已终止终端会话", "info");
 }
 
 function restartTerm() {
-  disposeTerm();
+  termSession?.dispose();
+  termSession = null;
+  termDead.value = false;
   void nextTick(ensureTerminal);
 }
 
-function disposeTerm() {
-  ro?.disconnect();
-  ro = null;
-  term?.dispose();
-  term = null;
-  fit = null;
-  termId = 0;
-  termDead.value = false;
+async function runInTerminal(cmd: string) {
+  ui.consoleTab = "terminal";
+  ui.consoleVisible = true;
+  await nextTick();
+  if (termDead.value) {
+    termSession?.dispose();
+    termSession = null;
+    termDead.value = false;
+  }
+  await ensureTerminal();
+  // 等待 ConPTY 提示符就绪后再写入命令
+  setTimeout(() => {
+    termSession?.write(cmd.endsWith("\r") ? cmd : `${cmd}\r`);
+    termSession?.focus();
+  }, 120);
 }
 
-// 输出/退出事件 → xterm（base64 → UTF-8 字节 → 文本）
-function decodeB64(b64: string): string {
-  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-  return new TextDecoder().decode(bytes);
+function onTerminalRunEvent(e: Event) {
+  const cmd = (e as CustomEvent<string>).detail;
+  if (typeof cmd === "string" && cmd.trim()) {
+    void runInTerminal(cmd.trim());
+  }
 }
 
-onMounted(async () => {
-  unOut = await api.onTerminalOut((e) => {
-    if (e.id === termId && term) term.write(decodeB64(e.data));
-  });
-  unExit = await api.onTerminalExit((e) => {
-    if (e.id === termId && term) {
-      term.write(`\r\n\x1b[90m[会话已结束 exit ${e.code ?? "null"}]\x1b[0m\r\n`);
-      termDead.value = true;
-      termId = 0;
-    }
-  });
+onMounted(() => {
+  window.addEventListener("mouseup", onWinMouseUp);
+  window.addEventListener("mousedown", closeCtx);
+  window.addEventListener("emd-terminal-run", onTerminalRunEvent);
+  if (ui.pendingTerminalCmd) {
+    const cmd = ui.pendingTerminalCmd;
+    ui.pendingTerminalCmd = "";
+    void runInTerminal(cmd);
+  } else if (ui.consoleTab === "terminal" && ui.consoleVisible) {
+    void nextTick(() => ensureTerminal());
+  }
 });
 
 onUnmounted(() => {
-  unOut?.();
-  unExit?.();
-  disposeTerm();
+  unmounted = true;
+  if (filterTimer) clearTimeout(filterTimer);
+  window.removeEventListener("mouseup", onWinMouseUp);
+  window.removeEventListener("mousedown", closeCtx);
+  window.removeEventListener("emd-terminal-run", onTerminalRunEvent);
+  termSession?.dispose();
+  termSession = null;
 });
 
 watch(
@@ -419,6 +750,10 @@ watch(
 </script>
 
 <style scoped>
+.cs-problems {
+  user-select: text;
+  -webkit-user-select: text;
+}
 .cs-problem {
   display: flex;
   align-items: flex-start;
@@ -426,6 +761,8 @@ watch(
   padding: 3px 8px;
   font-size: var(--font-ui-size);
   line-height: 1.5;
+  user-select: text;
+  -webkit-user-select: text;
 }
 .cs-problem:hover {
   background: var(--background-modifier-hover);
@@ -435,15 +772,50 @@ watch(
   flex-shrink: 0;
   margin-top: 2px;
 }
+.cs-problem.is-clickable {
+  cursor: pointer;
+}
 .cs-problem-loc {
   flex-shrink: 0;
-  color: var(--text-accent, #8b6cef);
+  color: var(--text-accent);
   font-family: var(--font-mono);
   font-size: var(--font-ui-smaller);
 }
 .cs-problem-msg {
-  color: var(--text-muted);
+  flex: 1;
+  min-width: 0;
+  color: var(--text-normal);
   word-break: break-word;
+}
+.cs-problem-copy {
+  opacity: 0;
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-s);
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: opacity var(--anim-hover), background var(--anim-hover), transform var(--anim-press);
+}
+.cs-problem:hover .cs-problem-copy {
+  opacity: 1;
+}
+.cs-problem-copy:hover {
+  background: var(--background-primary);
+  color: var(--text-normal);
+}
+.cs-problem-copy:active {
+  transform: scale(0.92);
+}
+@media (hover: none) {
+  .cs-problem-copy {
+    opacity: 1;
+  }
+  .cs-problem-copy:active {
+    transform: none;
+  }
 }
 .cs-panel {
   position: relative;
@@ -453,10 +825,7 @@ watch(
   flex-direction: column;
   flex-shrink: 0;
   overflow: hidden;
-  /* 收起时只留页签条高度（33px），页面结构始终在位。
-     不对 height 做过渡 —— 动 height 会触发 reflow，且拖拽调高时会全程追赶（红线2）。 */
 }
-/* 收起态：仅显示页签栏 */
 .cs-panel.is-collapsed {
   height: 33px !important;
 }
@@ -486,34 +855,56 @@ watch(
   display: flex;
   gap: var(--space-1);
 }
-/* 页签本体由 BaseTabs 提供（含徽标与按压反馈） */
 .cs-running {
   color: var(--text-faint);
   font-size: var(--font-ui-smaller);
+  white-space: nowrap;
 }
 .cs-actions {
   margin-left: auto;
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 4px;
+  min-width: 0;
 }
-.cs-kill {
+.cs-filter {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   height: 22px;
-  padding: 0 var(--space-3);
+  width: 148px;
+  padding: 0 6px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+}
+.cs-filter:focus-within {
+  border-color: var(--interactive-accent);
+}
+.cs-filter-ic {
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+.cs-filter-in {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
   font-size: var(--font-ui-smaller);
-  color: var(--text-error);
-  transition: background var(--anim-hover), transform var(--anim-press);
+  color: var(--text-normal);
 }
-.cs-kill:hover {
-  background: var(--background-modifier-hover);
+.cs-filter-in:focus {
+  outline: none;
 }
-.cs-kill:active {
-  transform: scale(0.96);
+.cs-filter-x {
+  display: flex;
+  align-items: center;
+  color: var(--text-faint);
 }
-@media (hover: none) {
-  .cs-kill:active {
-    transform: none;
-  }
+.cs-filter-x:hover {
+  color: var(--text-normal);
 }
 .cs-tool-btn {
   width: 24px;
@@ -523,11 +914,26 @@ watch(
   justify-content: center;
   border-radius: var(--radius-s);
   color: var(--text-muted);
+  flex-shrink: 0;
   transition: background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
 }
 .cs-tool-btn:hover {
   background: var(--background-modifier-hover);
   color: var(--text-normal);
+}
+.cs-tool-btn.is-active {
+  background: var(--interactive-accent-hover-alt);
+  color: var(--text-error);
+}
+.cs-tool-btn.is-ai {
+  color: var(--text-accent);
+}
+.cs-tool-btn.is-kill {
+  color: var(--text-error);
+}
+.cs-tool-btn.is-kill:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-error);
 }
 .cs-tool-btn:active {
   transform: scale(0.92);
@@ -548,42 +954,66 @@ watch(
   padding: 18px 8px;
   font-size: var(--font-ui-size);
 }
-/* ---- 输出虚拟滚动 ----
-   行是等高的（固定 line-height），所以虚拟化成立。
-   命令头与输出行共用同一行高，才能放进同一个可视窗口。 */
+/* ---- 输出虚拟滚动：等高行 + 水平滚动 + 自由划选复制 ---- */
 .cs-virtual {
   position: relative;
   padding: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
 }
 .cs-vp {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: auto;
   padding: 4px 0 8px;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
 }
 .cs-vp-inner {
   position: relative;
-  width: 100%;
+  min-width: 100%;
 }
 .cs-vp-win {
   position: absolute;
-  inset: 0 0 auto 0;
+  top: 0;
+  left: 0;
+  min-width: 100%;
+  width: max-content;
   will-change: transform;
 }
 .cs-line {
   display: block;
   height: 18px;
   line-height: 18px;
-  padding: 0 10px;
+  padding: 0 12px;
   font-family: var(--font-mono);
   font-size: var(--font-ui-smaller);
-  color: var(--text-muted);
+  color: var(--text-normal);
   white-space: pre;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  user-select: text;
+  -webkit-user-select: text;
 }
-/* 探针：离屏但保留布局，用于实测行高 */
+.cs-line:hover {
+  background: var(--background-modifier-hover);
+}
+.cs-line.is-err {
+  color: var(--text-error);
+}
+.cs-line.is-warn {
+  color: var(--text-warning);
+}
+.cs-link {
+  color: var(--link-color);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.cs-link:hover {
+  color: var(--link-color-hover);
+}
 .cs-probe {
   position: absolute;
   visibility: hidden;
@@ -591,7 +1021,6 @@ watch(
   top: 0;
   left: 0;
 }
-/* 命令头行：与普通行同高，靠内层 flex 排布 */
 .cs-line.is-head {
   font-family: var(--font-ui);
   background: var(--background-secondary);
@@ -639,17 +1068,17 @@ watch(
   background: var(--interactive-accent-hover-alt);
   color: var(--interactive-accent);
 }
+.cs-status.is-ready {
+  color: var(--text-success);
+}
 .cs-status.is-failed {
-  background: rgba(233, 49, 71, 0.14);
   color: var(--text-error);
 }
 .cs-cmd {
   font-family: var(--font-mono);
   font-size: var(--font-ui-smaller);
   color: var(--text-normal);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: pre;
 }
 .cs-code {
   margin-left: auto;
@@ -658,9 +1087,6 @@ watch(
   font-size: var(--font-ui-smaller);
   font-family: var(--font-mono);
 }
-.cs-line.is-err {
-  color: var(--text-error);
-}
 .cs-term-body {
   flex: 1;
   min-height: 0;
@@ -668,5 +1094,54 @@ watch(
 }
 .cs-term-host {
   height: 100%;
+}
+/* ---- 右键菜单 ---- */
+.cs-menu {
+  position: fixed;
+  z-index: 360;
+  min-width: 172px;
+  padding: 4px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-secondary);
+  box-shadow: var(--shadow-l2);
+  animation: cs-menu-in var(--anim-enter);
+}
+@keyframes cs-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+.cs-menu-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: var(--radius-s);
+  color: var(--text-normal);
+  font-size: var(--font-ui-size);
+  text-align: left;
+  transition: background var(--anim-hover), transform var(--anim-press);
+}
+.cs-menu-row:hover {
+  background: var(--background-modifier-hover);
+}
+.cs-menu-row.is-accent {
+  color: var(--text-accent);
+}
+.cs-menu-row:active {
+  transform: scale(0.98);
+}
+@media (hover: none) {
+  .cs-menu-row:active {
+    transform: none;
+  }
+}
+.cs-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--background-modifier-border);
 }
 </style>

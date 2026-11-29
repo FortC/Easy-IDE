@@ -1,7 +1,14 @@
 import { defineStore } from "pinia";
 import { api } from "../ipc/tauri";
-import { defaultSettings, type AppSettings, type MotionLevel } from "../types";
+import { defaultSettings, type MotionLevel } from "../types";
 import { setLang } from "../i18n";
+
+/** 轻量查询代码配色明暗归属（避免首屏静态拉入整套 editorThemes 色板与语法高亮表） */
+function codeThemeModeOf(pref: string): "dark" | "light" | null {
+  if (pref === "paper" || pref === "warm") return "light";
+  if (pref === "deep" || pref === "midnight" || pref === "contrast") return "dark";
+  return null;
+}
 
 export const useSettingsStore = defineStore("settings", {
   state: () => ({
@@ -25,24 +32,41 @@ export const useSettingsStore = defineStore("settings", {
       } catch {
         /* 忽略 */
       }
+      // 修正历史残留的「亮色界面 + 暗色代码主题」（如 contrast 黑底）割裂状态
+      const codeMode = codeThemeModeOf(this.data.code_theme);
+      const healed = !!(codeMode && codeMode !== (this.data.theme === "light" ? "light" : "dark"));
+      if (healed) {
+        this.data.code_theme = "auto";
+      }
       this.loaded = true;
       this.applyTheme();
       setLang(this.data.language === "en" ? "en" : "zh");
       this.applyFontScale();
       this.applyMotionLevel();
+      if (healed) void this.persist();
     },
     async persist() {
       await api.saveSettings(this.data);
     },
     setTheme(theme: "dark" | "light") {
       this.data.theme = theme;
-      this.applyTheme(true);
-      this.persist();
+      // 切换界面明暗时，若原手选代码配色明暗相反则自动归回跟随界面，杜绝切换后编辑区仍为黑色/白色
+      const codeMode = codeThemeModeOf(this.data.code_theme);
+      if (codeMode && codeMode !== theme) {
+        this.data.code_theme = "auto";
+      }
+      this.applyTheme();
+      void this.persist();
     },
-    /** 代码配色主题（"auto" 跟随界面；SourceEditor 监听字段变化即时换肤） */
+    /** 代码配色主题（"auto" 跟随界面；手选深/浅代码配色时同步界面明暗，保持全站视觉统一） */
     setCodeTheme(key: string) {
       this.data.code_theme = key;
-      this.persist();
+      const codeMode = codeThemeModeOf(key);
+      if (codeMode && codeMode !== this.data.theme) {
+        this.data.theme = codeMode;
+        this.applyTheme();
+      }
+      void this.persist();
     },
     toggleTheme() {
       this.setTheme(this.data.theme === "dark" ? "light" : "dark");
@@ -53,8 +77,8 @@ export const useSettingsStore = defineStore("settings", {
       this.persist();
     },
     applyFontScale() {
-      const map: Record<string, number> = { xs: 0.85, sm: 0.925, md: 1, lg: 1.1, xl: 1.2 };
-      const scale = map[this.data.font_scale] || 0.925;
+      const map: Record<string, number> = { xs: 0.9, sm: 0.96, md: 1.04, lg: 1.12, xl: 1.22 };
+      const scale = map[this.data.font_scale] || 1;
       document.documentElement.style.setProperty("--font-scale", String(scale));
     },
     setFontScale(scale: string) {
@@ -74,23 +98,11 @@ export const useSettingsStore = defineStore("settings", {
       this.applyMotionLevel();
       this.persist();
     },
-    applyTheme(animate = false) {
-      const apply = () => {
-        document.documentElement.dataset.theme =
-          this.data.theme === "light" ? "light" : "dark";
-      };
-      // 主题切换用 View Transitions 做一次合成器快照 crossfade（时长见 theme.css）；
-      // 不支持该 API 或系统要求减少动效时直接切换，零额外开销
-      const doc = document as unknown as { startViewTransition?: (cb: () => void) => void };
-      if (
-        animate &&
-        doc.startViewTransition &&
-        !window.matchMedia("(prefers-reduced-motion: reduce)").matches
-      ) {
-        doc.startViewTransition(apply);
-      } else {
-        apply();
-      }
+    applyTheme() {
+      // 直接切换根属性走纯 CSS 变量重绘（<4ms），避免 startViewTransition 在大文件树/编辑器下截取全屏位图造成卡顿
+      const next = this.data.theme === "light" ? "light" : "dark";
+      document.documentElement.dataset.theme = next;
+      document.documentElement.style.colorScheme = next;
     },
   },
 });

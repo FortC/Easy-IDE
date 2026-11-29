@@ -123,10 +123,13 @@ fn local_snapshot(root: &Path) -> Vec<(String, u64, u64)> {
     for entry in walkdir::WalkDir::new(root)
         .into_iter()
         .filter_entry(|e| {
-            e.depth() == 0
-                || (!e.file_name().to_string_lossy().starts_with('.')
-                    && e.file_name() != "node_modules"
-                    && e.file_name().to_string_lossy() != "Thumbs.db")
+            if e.depth() == 0 {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            !name.starts_with('.')
+                && !crate::code_index::engine::is_excluded_dir(&name)
+                && name != "Thumbs.db"
         })
     {
         let Ok(e) = entry else { continue };
@@ -134,6 +137,9 @@ fn local_snapshot(root: &Path) -> Vec<(String, u64, u64)> {
             continue;
         }
         let Ok(meta) = e.metadata() else { continue };
+        if meta.len() > 8 * 1024 * 1024 {
+            continue;
+        }
         let rel = e
             .path()
             .strip_prefix(root)
@@ -175,7 +181,15 @@ where
     let remote = parse_remote_list(&remote_raw);
     let remote_map: std::collections::HashMap<String, RemoteFile> = remote
         .into_iter()
-        .map(|f| (f.path.trim_start_matches('/').to_string(), f))
+        .filter_map(|mut f| {
+            let clean = f.path.replace('\\', "/").trim_start_matches('/').to_string();
+            // 远端返回的路径必须通过工作区安全边界与受保护配置校验，防恶意服务穿越写盘
+            if clean.is_empty() || crate::state::ensure_writable_in_vault(root, &clean).is_err() {
+                return None;
+            }
+            f.path = clean.clone();
+            Some((clean, f))
+        })
         .collect();
     let local = local_snapshot(root);
 
@@ -245,8 +259,8 @@ where
             i + 1,
             total,
         );
-        let full = root.join(&act.path);
         let res: Result<()> = (|| {
+            let full = crate::state::ensure_writable_in_vault(root, &act.path)?;
             match act.kind {
                 "upload" => {
                     let content = std::fs::read_to_string(&full)

@@ -48,6 +48,33 @@ pub struct AppSettings {
     pub jdk_path: String,
     /// Maven 主目录或 mvn.cmd 路径
     pub maven_path: String,
+    /// 全局默认 Maven settings.xml 路径（空 = 自动继承 .idea 或 Maven 默认）
+    #[serde(default)]
+    pub maven_settings: String,
+    /// 全局默认 Maven 本地仓库路径（-Dmaven.repo.local；空 = 自动继承 .idea 或 ~/.m2/repository）
+    #[serde(default)]
+    pub maven_repo_local: String,
+    /// Maven 默认并行构建线程数（如 "1C" / "2C" / "4"；空 = 单线程默认）
+    #[serde(default)]
+    pub maven_threads: String,
+    /// Maven 构建默认跳过测试（-DskipTests）
+    #[serde(default)]
+    pub maven_skip_tests: bool,
+    /// Maven 默认离线模式（-o）
+    #[serde(default)]
+    pub maven_offline: bool,
+    /// 默认 JVM 初始堆内存（如 "512m"；空 = JVM 默认）
+    #[serde(default)]
+    pub jvm_xms: String,
+    /// 默认 JVM 最大堆内存（如 "2048m"；空 = JVM 默认）
+    #[serde(default)]
+    pub jvm_xmx: String,
+    /// 默认附加 JVM / MAVEN_OPTS 参数（如 "-Dfile.encoding=UTF-8 -XX:+UseG1GC"）
+    #[serde(default)]
+    pub jvm_options: String,
+    /// 自动继承当前项目 `.idea` 配置（JDK / Maven / settings.xml / 本地仓库 / VM 参数，默认开启）
+    #[serde(default = "default_true")]
+    pub auto_inherit_idea: bool,
     /// node.exe 路径
     pub node_path: String,
     /// git.exe 路径
@@ -55,6 +82,9 @@ pub struct AppSettings {
     /// svn.exe 路径（空 = 自动探测）
     #[serde(default)]
     pub svn_path: String,
+    /// JRebel Agent 路径（jrebel64.dll / jrebel.jar 或所在目录；空 = 自动扫描 IDEA 插件目录）
+    #[serde(default)]
+    pub jrebel_path: String,
     /// 小计（jot）存放目录（vault 内相对路径；空 = "jots"）
     #[serde(default)]
     pub jot_dir: String,
@@ -69,6 +99,54 @@ pub struct AppSettings {
     /// B7-B 档：模型名，如 qwen2.5-coder:7b（留空时后端探测）
     #[serde(default)]
     pub local_llm_model: String,
+    /// 多套 AI 接口档案（OpenAI / Anthropic / 兼容中转等独立保存，切换互不覆盖 Key）
+    #[serde(default)]
+    pub ai_profiles: Vec<AiProfile>,
+    /// 当前激活的 AI 档案 id（空 = 直接使用顶层 ai_* 字段）
+    #[serde(default)]
+    pub active_ai_profile: String,
+    /// 用户自定义的 AI CLI 快捷项（补充内置 claude / codex / gemini / opencode / aider）
+    #[serde(default)]
+    pub ai_custom_clis: Vec<AiCliItem>,
+    /// 内置 AI CLI 的非交互团队调度模板覆盖（cli_id -> 命令模板，支持 {prompt} / {prompt_file}，不含占位符走 stdin）
+    #[serde(default)]
+    pub ai_cli_templates: HashMap<String, String>,
+    /// 人工编写代码时是否启用 AI 行内代码预测（Ghost Text，默认开启）
+    #[serde(default = "default_true")]
+    pub ai_code_predict: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AiProfile {
+    pub id: String,
+    pub name: String,
+    /// "openai" | "anthropic"
+    pub provider: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    /// 该档案关联的候选模型列表（从 CC Switch / Pi 导入或拉取模型列表后自动沉淀，供面板快捷切换）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AiCliItem {
+    pub id: String,
+    pub name: String,
+    /// 启动命令（如 `claude`、`codex` 或自定义脚本）
+    pub command: String,
+    /// 默认附加参数（可选）
+    pub args: String,
+    /// 多 Agent 团队非交互调度模板（可选；支持 {prompt} / {prompt_file}，留空则向 stdin 写入任务提示词）
+    #[serde(default)]
+    pub task_template: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -140,15 +218,30 @@ impl Default for AppSettings {
             log_template_name: String::new(),
             jdk_path: String::new(),
             maven_path: String::new(),
+            maven_settings: String::new(),
+            maven_repo_local: String::new(),
+            maven_threads: String::new(),
+            maven_skip_tests: false,
+            maven_offline: false,
+            jvm_xms: String::new(),
+            jvm_xmx: String::new(),
+            jvm_options: String::new(),
+            auto_inherit_idea: true,
             node_path: String::new(),
             git_path: String::new(),
             svn_path: String::new(),
+            jrebel_path: String::new(),
             jot_dir: String::new(),
             keybindings: std::collections::HashMap::new(),
             // 本地模型默认关闭：用户没装 Ollama 时开着只会让请求全部失败
             local_llm_enabled: false,
             local_llm_base: "http://localhost:11434/v1".into(),
             local_llm_model: String::new(),
+            ai_profiles: vec![],
+            active_ai_profile: String::new(),
+            ai_custom_clis: vec![],
+            ai_cli_templates: HashMap::new(),
+            ai_code_predict: true,
         }
     }
 }
@@ -197,15 +290,31 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &std::path::Path, default: T) -
     }
 }
 
-fn write_json<T: Serialize + ?Sized>(path: &std::path::Path, value: &T) {
+/// 多进程安全原子写入：按 PID 生成独立临时文件再覆盖重命名，并在 Windows 并发读锁时短暂重试
+pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(json) = serde_json::to_vec_pretty(value) {
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_err() {
+        return;
+    }
+    for attempt in 0..5 {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return;
         }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+}
+
+fn write_json<T: Serialize + ?Sized>(path: &std::path::Path, value: &T) {
+    static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Ok(json) = serde_json::to_vec_pretty(value) {
+        atomic_write(path, &json);
     }
 }
 
@@ -269,14 +378,22 @@ mod tests {
         assert_eq!(s2.svn_path, "");
         assert_eq!(s2.jot_dir, "");
 
-        let mut s3 = AppSettings::default();
-        s3.svn_path = "C:/svn/svn.exe".into();
-        s3.jot_dir = "my-jots".into();
+        let s3 = AppSettings {
+            svn_path: "C:/svn/svn.exe".into(),
+            jot_dir: "my-jots".into(),
+            ..Default::default()
+        };
         assert_eq!(s3.jot_dir_or_default(), "my-jots");
         let json3 = serde_json::to_string(&s3).unwrap();
         assert!(json3.contains("svn_path"));
         let s4: AppSettings = serde_json::from_str(&json3).unwrap();
         assert_eq!(s4.svn_path, "C:/svn/svn.exe");
         assert_eq!(s4.jot_dir, "my-jots");
+        // 新增 Maven/JVM/IDEA 继承字段向后兼容：旧 JSON 默认开启 auto_inherit_idea
+        assert!(s.auto_inherit_idea);
+        assert_eq!(s.maven_settings, "");
+        assert_eq!(s.maven_repo_local, "");
+        assert_eq!(s.jvm_xms, "");
+        assert_eq!(s.jvm_xmx, "");
     }
 }

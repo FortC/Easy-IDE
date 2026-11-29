@@ -11,6 +11,7 @@ mod maven;
 mod pkg;
 mod project_model;
 mod recipe;
+mod skills;
 mod toolchain;
 mod tray;
 mod index;
@@ -31,22 +32,8 @@ pub fn run() {
     let rust_start_ms = rust_start.to_string();
 
     tauri::Builder::default()
-        // 单实例：已运行时右键/双击打开文件 → 聚焦窗口并转发路径（必须最先注册）
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            use tauri::Emitter;
-            if let Some(w) = app.get_webview_window("main") {
-                // 窗口可能被隐藏到托盘，先 show 再还原聚焦
-                let _ = w.show();
-                let _ = w.unminimize();
-                let _ = w.set_focus();
-            }
-            if let Some(file) = args.iter().skip(1).rev().find(|a| {
-                let l = a.to_lowercase();
-                l.ends_with(".md") || l.ends_with(".markdown") || l.ends_with(".canvas")
-            }) {
-                let _ = app.emit("os-open-file", file.clone());
-            }
-        }))
+        // 多实例架构：不再锁定单实例，允许同时打开多个独立的 EasyIDE 应用窗口，
+        // 各自拥有独立的工作区上下文、编辑器、终端、AI 会话与运行进程。
         .plugin(tauri_plugin_dialog::init())
         .manage(state::AppState::default())
         .register_uri_scheme_protocol("emdasset", |ctx, request| {
@@ -57,28 +44,31 @@ pub fn run() {
             // 前端 main.ts 读取 __easyideTauriStart 计算 tauri_to_mount 段
             if let Some(w) = app.get_webview_window("main") {
                 let s = rust_start_ms.clone();
-                let _ = w.eval(&format!(
+                let _ = w.eval(format!(
                     "window.__easyideTauriStart = {} - performance.timeOrigin;",
                     s
                 ));
             }
-            // 捕获启动参数中的文件路径（右键"用 EasyIDE 打开"）
-            let st = app.state::<state::AppState>();
-            if let Some(file) = std::env::args().skip(1).rev().find(|a| {
-                let l = a.to_lowercase();
-                l.ends_with(".md") || l.ends_with(".markdown") || l.ends_with(".canvas")
-            }) {
-                if let Ok(mut pf) = st.pending_file.lock() {
-                    *pf = Some(file);
+            // 解析启动参数：支持 --vault <dir> / 裸目录路径 / 文件路径 / --new-window
+            let cli_args: Vec<String> = std::env::args().skip(1).collect();
+            if let Some(target) = parse_startup_args(&cli_args, |p| Path::new(p).is_dir()) {
+                let st = app.state::<state::AppState>();
+                if target.kind == "file" {
+                    if let (Some(file), Ok(mut pf)) = (target.path.clone(), st.pending_file.lock()) {
+                        *pf = Some(file);
+                    }
                 }
+                if let Ok(mut guard) = st.startup_target.lock() {
+                    *guard = Some(target);
+                };
             }
-            // 系统托盘：创建失败只告警，不影响启动（此时关闭按钮走正常退出，见 tray::minimize_to_tray_enabled）
+            // 系统托盘：仅主实例创建（分身窗口自动跳过，关闭即干净退出）
             if let Err(e) = tray::init(app.handle()) {
                 eprintln!("[托盘] 创建失败，关闭窗口将直接退出：{}", e);
             }
             Ok(())
         })
-        // 关闭请求（标题栏关闭按钮 / Alt+F4）→ 不退出，隐藏到托盘
+        // 关闭请求（标题栏关闭按钮 / Alt+F4）：主实例隐藏到托盘，独立分身窗口直接退出
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if tray::minimize_to_tray_enabled() {
@@ -93,6 +83,8 @@ pub fn run() {
             commands::vault::create_vault,
             commands::vault::close_vault,
             commands::vault::forget_vault,
+            commands::vault::open_in_new_window,
+            commands::vault::get_startup_target,
             commands::fsops::read_text_file,
             commands::fsops::write_text_file,
             commands::fsops::path_exists,
@@ -101,6 +93,7 @@ pub fn run() {
             commands::fsops::create_folder,
             commands::fsops::rename_path,
             commands::fsops::delete_path,
+            commands::fsops::reveal_in_explorer,
             commands::fsops::save_image,
             commands::fsops::write_external,
             commands::search::search_files,
@@ -127,13 +120,20 @@ pub fn run() {
             commands::os_open::save_temp_back,
             commands::os_open::register_context_menu,
             commands::os_open::unregister_context_menu,
+            commands::os_open::get_file_assoc_status,
             commands::os_open::open_default_apps_settings,
             commands::fsops::import_files,
+            commands::fsops::paste_clipboard_files,
             commands::fsops::read_external_binary,
             commands::fsops::list_all_files_with_mtime,
             commands::fsops::duplicate_file,
             commands::fsops::delete_files,
             commands::ai::ai_chat,
+            commands::ai::ai_code_predict,
+            commands::ai::ai_list_models,
+            commands::ai::ai_env_hints,
+            commands::ai::ai_import_local_configs,
+            commands::ai::ai_cli_detect,
             commands::code_index::code_symbol_search,
             commands::code_index::code_file_symbols,
             commands::code_index::code_file_search,
@@ -153,29 +153,55 @@ pub fn run() {
             commands::agent::agent_run_command,
             commands::agent::agent_kill_command,
             commands::agent::agent_list_running,
+            commands::team::team_runs_list,
+            commands::team::team_runs_save,
+            commands::team::team_preview_command,
+            commands::team::team_run_worker,
+            commands::team::team_kill_worker,
             commands::recipe_cmd::saved_actions_list,
             commands::recipe_cmd::saved_actions_save,
             commands::recipe_cmd::saved_action_run,
+            commands::run_config::run_configs_list,
+            commands::run_config::run_configs_save,
+            commands::run_config::run_configs_import_idea,
+            commands::run_config::run_configs_scan_modules,
+            commands::run_config::run_config_ensure_rebel_xml,
+            commands::run_config::run_config_execute,
+            commands::run_config::toolchain_list_jdks,
+            commands::run_config::toolchain_detect_jrebel,
             commands::build_cmd::build_detect,
             commands::build_cmd::build_goal_run,
+            commands::build_cmd::quick_sync_hot_assets,
+            commands::build_cmd::build_list_frontend_targets,
             commands::agent::agent_sessions_list,
             commands::agent::agent_session_load,
             commands::agent::agent_session_save,
             commands::agent::agent_session_delete,
+            skills::skills_list,
+            skills::skill_read,
+            skills::skill_read_resource,
             commands::agent::toolchain_detect,
             commands::tools::vcs_status,
             commands::tools::vcs_diff,
             commands::tools::vcs_log,
             commands::tools::vcs_tags,
+            commands::tools::vcs_branches,
+            commands::tools::vcs_exec_action,
+            commands::tools::vcs_file_line_changes,
+            commands::tools::vcs_blame,
             commands::tools::maven_dep_tree,
             commands::tools::maven_module_tree,
             commands::tools::maven_module_deps,
             commands::tools::maven_apply_exclusion,
             commands::tools::toolchain_refresh,
+            commands::tools::idea_detect_project_config,
             commands::tools::local_llm_probe,
             commands::tools::pkg_baselines,
             commands::tools::pkg_build,
             commands::tools::pkg_history,
+            commands::tools::pkg_batches_list,
+            commands::tools::pkg_batches_save,
+            commands::tools::pkg_build_files,
             commands::agent::diff_preview,
             commands::recipe_cmd::project_detect,
             commands::recipe_cmd::recipe_list,
@@ -200,6 +226,7 @@ pub fn run() {
             match event {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                     commands::agent::kill_all_tracked();
+                    commands::team::kill_all_tracked();
                     commands::terminal::kill_session();
                 }
                 _ => {}
@@ -244,16 +271,14 @@ fn serve_asset(app: &tauri::AppHandle, uri: &str) -> tauri::http::Response<Vec<u
         Some(vc) => vc,
         None => return not_found(),
     };
-    let full: PathBuf = vc.root.join(rel_path);
-    if !full.starts_with(&vc.root) {
-        return not_found();
-    }
-
-    // 大小写不敏感二次校验（Windows 路径 join 后仍需确认未越界）
-    let root_lower = vc.root.to_string_lossy().to_lowercase();
-    let full_lower = full.to_string_lossy().to_lowercase();
-    if !full_lower.starts_with(&root_lower) {
-        return not_found();
+    let full: PathBuf = match vc.safe_join(&rel) {
+        Ok(p) => p,
+        Err(_) => return not_found(),
+    };
+    if let Ok(meta) = std::fs::metadata(&full) {
+        if meta.len() > 64 * 1024 * 1024 {
+            return not_found();
+        }
     }
 
     let bytes = match std::fs::read(&full) {
@@ -280,5 +305,114 @@ fn mime_of(ext: &str) -> &'static str {
         "avif" => "image/avif",
         "pdf" => "application/pdf",
         _ => "application/octet-stream",
+    }
+}
+
+/// 解析启动命令行参数（纯函数，便于单测）：
+/// - `--vault <dir>` / `--vault=<dir>`：直接打开指定目录
+/// - 裸目录路径（`is_dir(arg)` 为 true）：直接打开该目录（如资源管理器右键或终端 `EasyIDE.exe D:\proj`）
+/// - 支持的源码/文档文件路径：进入系统打开文件流程
+/// - `--new-window` / `--blank`：进入空白欢迎页，不自动恢复上次项目
+fn parse_startup_args<F>(args: &[String], is_dir: F) -> Option<state::StartupTarget>
+where
+    F: Fn(&str) -> bool,
+{
+    let mut want_picker = false;
+    let mut file_hit: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].trim();
+        if a == "--vault" {
+            if let Some(next) = args.get(i + 1) {
+                let dir = next.trim();
+                if !dir.is_empty() {
+                    return Some(state::StartupTarget {
+                        kind: "vault".into(),
+                        path: Some(dir.to_string()),
+                    });
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(dir) = a.strip_prefix("--vault=") {
+            let dir = dir.trim();
+            if !dir.is_empty() {
+                return Some(state::StartupTarget {
+                    kind: "vault".into(),
+                    path: Some(dir.to_string()),
+                });
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--new-window" || a == "--blank" {
+            want_picker = true;
+            i += 1;
+            continue;
+        }
+        if !a.is_empty() && !a.starts_with('-') {
+            if is_dir(a) {
+                return Some(state::StartupTarget {
+                    kind: "vault".into(),
+                    path: Some(a.to_string()),
+                });
+            }
+            if commands::os_open::is_supported_os_file(a) {
+                file_hit = Some(a.to_string());
+            }
+        }
+        i += 1;
+    }
+    if let Some(f) = file_hit {
+        return Some(state::StartupTarget {
+            kind: "file".into(),
+            path: Some(f),
+        });
+    }
+    if want_picker {
+        return Some(state::StartupTarget {
+            kind: "picker".into(),
+            path: None,
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_startup_args_supports_vault_picker_dir_and_file() {
+        let to_vec = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // --vault <dir>
+        let r = parse_startup_args(&to_vec(&["--vault", r"D:\proj\a"]), |_| false).unwrap();
+        assert_eq!(r.kind, "vault");
+        assert_eq!(r.path.as_deref(), Some(r"D:\proj\a"));
+
+        // --vault=<dir>
+        let r = parse_startup_args(&to_vec(&["--vault=D:/proj/b"]), |_| false).unwrap();
+        assert_eq!(r.kind, "vault");
+        assert_eq!(r.path.as_deref(), Some("D:/proj/b"));
+
+        // --new-window
+        let r = parse_startup_args(&to_vec(&["--new-window"]), |_| false).unwrap();
+        assert_eq!(r.kind, "picker");
+        assert_eq!(r.path, None);
+
+        // 裸目录路径
+        let r = parse_startup_args(&to_vec(&[r"D:\proj\c"]), |p| p == r"D:\proj\c").unwrap();
+        assert_eq!(r.kind, "vault");
+        assert_eq!(r.path.as_deref(), Some(r"D:\proj\c"));
+
+        // 单文件
+        let r = parse_startup_args(&to_vec(&[r"D:\proj\App.java"]), |_| false).unwrap();
+        assert_eq!(r.kind, "file");
+        assert_eq!(r.path.as_deref(), Some(r"D:\proj\App.java"));
+
+        // 无参数
+        assert!(parse_startup_args(&[], |_| false).is_none());
     }
 }

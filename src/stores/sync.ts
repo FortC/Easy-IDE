@@ -1,7 +1,8 @@
 import { defineStore } from "pinia";
-import { listen } from "@tauri-apps/api/event";
 import { api } from "../ipc/tauri";
 import { t, tf } from "../i18n";
+
+let _syncBound = false;
 
 /** 同步状态：进度事件来自 Rust 端 mcp_sync */
 export const useSyncStore = defineStore("sync", {
@@ -10,39 +11,33 @@ export const useSyncStore = defineStore("sync", {
     message: "",
     done: 0,
     total: 0,
-    lastReport: "" ,
+    lastReport: "",
     lastError: "",
   }),
   actions: {
     async init() {
-      await listen<{ message: string; done: number; total: number }>(
-        "mcp-sync-progress",
-        (e) => {
-          this.running = true;
-          this.message = e.payload.message;
-          this.done = e.payload.done;
-          this.total = e.payload.total;
-        },
-      );
-      await listen<{
-        uploaded: string[];
-        downloaded: string[];
-        errors: string[];
-        remote_files: number;
-        local_files: number;
-      }>("mcp-sync-done", (e) => {
-        this.running = false;
-        const r = e.payload;
-        this.lastReport = tf("sy.done", { u: r.uploaded.length, d: r.downloaded.length, e: r.errors.length, l: r.local_files, r: r.remote_files });
-        if (r.errors.length > 0) {
-          this.lastError = r.errors.slice(0, 5).join("\n");
-        } else {
-          this.lastError = "";
-        }
+      if (_syncBound) return;
+      _syncBound = true;
+      await api.onMcpSyncProgress((p) => {
+        this.running = true;
+        this.message = p.message;
+        this.done = p.done;
+        this.total = p.total;
       });
-      await listen<string>("mcp-sync-error", (e) => {
+      await api.onMcpSyncDone((r) => {
         this.running = false;
-        this.lastError = e.payload;
+        this.lastReport = tf("sy.done", {
+          u: r.uploaded.length,
+          d: r.downloaded.length,
+          e: r.errors.length,
+          l: r.local_files,
+          r: r.remote_files,
+        });
+        this.lastError = r.errors.length > 0 ? r.errors.slice(0, 5).join("\n") : "";
+      });
+      await api.onMcpSyncError((err) => {
+        this.running = false;
+        this.lastError = err;
         this.lastReport = t("sy.fail");
       });
     },

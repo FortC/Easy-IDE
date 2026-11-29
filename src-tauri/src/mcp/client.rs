@@ -33,14 +33,17 @@ impl McpClient {
         env: &std::collections::HashMap<String, String>,
         server_name: &str,
     ) -> Result<Self> {
-        let mut cmd = Command::new(command);
+        // 兼容 Windows 下的 npx.cmd / uvx.exe 等可执行格式，自动附加隐式无窗口标志
+        let mut cmd = crate::toolchain::command_for(command).unwrap_or_else(|_| {
+            let mut c = Command::new(command);
+            crate::toolchain::hidden(&mut c);
+            c
+        });
         cmd.args(args)
             .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        // MCP server 也走隐式启动，避免弹控制台窗
-        crate::toolchain::hidden(&mut cmd);
+            .stderr(Stdio::piped());
         let mut child = cmd
             .spawn()
             .with_context(|| format!("无法启动 MCP 服务：{}", command))?;
@@ -52,10 +55,21 @@ impl McpClient {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("MCP 服务无标准输出"))?;
+        let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let err_store = stderr_buf.clone();
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let _ = stderr.take(4096).read_to_end(&mut buf);
+                if let Ok(mut guard) = err_store.lock() {
+                    *guard = crate::toolchain::decode_console_bytes(&buf).trim().to_string();
+                }
+            });
+        }
 
         let (tx, rx) = std::sync::mpsc::channel::<Value>();
-        // 读线程：逐行读 JSON-RPC 响应（sender 克隆进线程，原句柄留在结构体维持通道）
-        let tx_reader = tx.clone();
+        // 读线程独占唯一 tx（不 clone 留在栈上）：子进程异常秒退时 stdout 关闭即令 rx 立刻返回 Disconnected，不再空等 30 秒超时
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
@@ -66,10 +80,11 @@ impl McpClient {
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
                     // 只转发带 id 的响应；通知与请求忽略（云盘 MCP 常无）
-                    if v.get("id").is_some() && (v.get("result").is_some() || v.get("error").is_some()) {
-                        if tx_reader.send(v).is_err() {
-                            break;
-                        }
+                    if v.get("id").is_some()
+                        && (v.get("result").is_some() || v.get("error").is_some())
+                        && tx.send(v).is_err()
+                    {
+                        break;
                     }
                 }
             }
@@ -84,15 +99,24 @@ impl McpClient {
         };
 
         // initialize 握手
-        let result = client.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "easyide", "version": "0.1.0" }
-            }),
-            Duration::from_secs(30),
-        )?;
+        let result = client
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "easyide", "version": "0.2.7" }
+                }),
+                Duration::from_secs(30),
+            )
+            .map_err(|e| {
+                let detail = stderr_buf.lock().ok().map(|g| g.clone()).unwrap_or_default();
+                if detail.is_empty() {
+                    e
+                } else {
+                    anyhow!("{}（stderr: {}）", e, detail)
+                }
+            })?;
         let _ = result
             .get("serverInfo")
             .and_then(|s| s.get("name"))

@@ -46,12 +46,14 @@ import { computed, ref, watch } from "vue";
 import Icon from "../common/Icon.vue";
 import { useEditorStore } from "../../stores/editor";
 import { useNotesIndexStore } from "../../stores/notesIndex";
+import { useUiStore } from "../../stores/ui";
 import { resolveTarget } from "../../lib/markdown/links";
 import type { Backlink, NoteLink } from "../../types";
 import { t } from "../../i18n";
 
 const editor = useEditorStore();
 const indexStore = useNotesIndexStore();
+const ui = useUiStore();
 const backlinks = ref<Backlink[]>([]);
 
 /** 出链条目：解析到目标路径则为可跳转 */
@@ -111,7 +113,7 @@ async function jump(b: Backlink) {
 async function openOutgoing(o: OutLink) {
   if (!o.path) {
     // 未解析目标 → 询问创建（与预览内链行为一致）
-    if (confirm(t("pv.createConfirm").replace("{name}", o.target))) {
+    if (await ui.confirm(t("pv.createConfirm").replace("{name}", o.target), { title: "新建笔记" })) {
       const { useVaultStore } = await import("../../stores/vault");
       await useVaultStore().newNote(null, o.target);
     }

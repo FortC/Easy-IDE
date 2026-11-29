@@ -1,50 +1,223 @@
 <template>
   <div class="mv-panel">
-    <div class="emd-panel-header">
-      <Icon name="package" :size="13" />
-      <span>{{ t("mv.title") }}</span>
-      <span class="mv-count">
-        {{ view === "mods" ? modTree.length + " " + t("mv.modCount") : modules.length ? modules.length + " mod" : "" }}
-      </span>
+    <!-- 顶部 IDEA 风格工具栏：刷新 / 自定义命令 / 全局开关 / 折叠 / 设置 -->
+    <div class="mv-toolbar">
+      <button
+        class="mv-tbtn"
+        :title="view === 'tree' ? '重新加载所有 Maven 项目 (Reload)' : '重新分析依赖树'"
+        :disabled="loading || modLoading"
+        @click="loadCurrent"
+      >
+        <Icon name="refresh-cw" :size="13" />
+      </button>
+      <button
+        class="mv-tbtn"
+        :class="{ 'is-on': goalBarOpen }"
+        title="执行自定义 Maven 目标（如 clean install -T 1C）"
+        @click="goalBarOpen = !goalBarOpen"
+      >
+        <Icon name="terminal" :size="13" />
+      </button>
+
+      <span class="mv-sep" />
+
+      <button
+        class="mv-flag-btn"
+        :class="{ 'is-on': opts.skipTests }"
+        title="跳过测试（执行命令自动附带 -DskipTests）"
+        @click="toggleOpt('skipTests')"
+      >
+        <Icon name="zap" :size="11" />
+        <span>跳测</span>
+      </button>
+      <button
+        class="mv-flag-btn"
+        :class="{ 'is-on': opts.offline }"
+        title="离线模式（执行命令自动附带 -o）"
+        @click="toggleOpt('offline')"
+      >
+        <Icon name="cloud" :size="11" />
+        <span>离线</span>
+      </button>
+      <button
+        class="mv-flag-btn"
+        :class="{ 'is-on': opts.updateSnapshots }"
+        title="强制更新快照依赖（执行命令自动附带 -U）"
+        @click="toggleOpt('updateSnapshots')"
+      >
+        <Icon name="download" :size="11" />
+        <span>-U</span>
+      </button>
+
+      <span class="mv-spacer" />
+
+      <button
+        v-if="view === 'tree'"
+        class="mv-tbtn"
+        title="全部折叠"
+        @click="collapseAll"
+      >
+        <Icon name="minimize-2" :size="12" />
+      </button>
+      <button
+        class="mv-tbtn"
+        title="打开 Maven 工具链设置"
+        @click="ui.openSettings('toolchain')"
+      >
+        <Icon name="settings" :size="13" />
+      </button>
     </div>
 
+    <!-- 视图切换：项目与命令（IDEA 主视图） | 依赖树（冲突排查） -->
     <div class="mv-viewtabs" role="tablist">
+      <button
+        class="mv-viewtab"
+        :class="{ 'is-active': view === 'tree' }"
+        role="tab"
+        :aria-selected="view === 'tree'"
+        @click="view = 'tree'"
+      >
+        项目与命令
+        <span v-if="modTree.length" class="mv-tab-count">{{ modTree.length }}</span>
+      </button>
       <button
         class="mv-viewtab"
         :class="{ 'is-active': view === 'deps' }"
         role="tab"
         :aria-selected="view === 'deps'"
-        @click="view = 'deps'"
+        @click="switchToDeps"
       >
         {{ t("mv.viewDeps") }}
         <span v-if="conflictCount > 0" class="mv-conflict-badge">{{ conflictCount }}</span>
       </button>
-      <button
-        class="mv-viewtab"
-        :class="{ 'is-active': view === 'mods' }"
-        role="tab"
-        :aria-selected="view === 'mods'"
-        @click="switchToModules"
-      >
-        {{ t("mv.viewModules") }}
-        <span v-if="modTree.length" class="mv-tab-count">{{ modTree.length }}</span>
-      </button>
-      <button
-        class="mv-tool-btn"
-        :title="t('mv.refresh')"
-        :disabled="loading || modLoading"
-        @click="loadCurrent"
-      >
-        <Icon name="refresh-cw" :size="12" :class="{ 'is-spin': loading || modLoading }" />
-      </button>
+      <span v-if="activeFlagSummary" class="mv-flag-summary" :title="'当前生效全局参数：' + activeFlagSummary">
+        {{ activeFlagSummary }}
+      </span>
     </div>
 
-    <!-- 依赖树视图（mvn dependency:tree） -->
-    <template v-if="view === 'deps'">
+    <!-- 自定义 Maven 目标输入栏 -->
+    <div v-if="goalBarOpen" class="mv-goal-bar">
+      <div class="mv-goal-row">
+        <select v-model="customModule" class="mv-goal-mod" title="目标模块">
+          <option v-for="m in modTree" :key="m.rel_path" :value="m.rel_path">
+            {{ `${"　".repeat(Math.min(m.depth, 3))}${m.artifact_id || m.rel_path}` }}
+          </option>
+          <option v-if="!modTree.length" value=".">根项目 (.)</option>
+        </select>
+        <input
+          v-model="customGoal"
+          type="text"
+          class="mv-goal-in"
+          placeholder="输入目标，如 clean install -T 1C"
+          @keydown.enter="runCustomGoal"
+        />
+        <button
+          class="mv-goal-run"
+          :disabled="!customGoal.trim()"
+          title="执行 Maven 目标"
+          @click="runCustomGoal"
+        >
+          <Icon name="play" :size="11" />
+        </button>
+      </div>
+      <div v-if="recentGoals.length" class="mv-recent">
+        <button
+          v-for="g in recentGoals"
+          :key="g"
+          class="mv-recent-chip"
+          :title="'点击运行：mvn ' + g"
+          @click="runQuickCustom(g)"
+        >
+          {{ g }}
+        </button>
+      </div>
+    </div>
+
+    <!-- 视图 A：IDEA 风格 Maven 项目树（配置文件 / 生命周期 / 常用命令 / 插件 / 依赖项） -->
+    <template v-if="view === 'tree'">
+      <div v-if="modTree.length > 2" class="mv-search-bar">
+        <Icon name="search" :size="12" class="mv-search-ic" />
+        <input
+          v-model="modFilter"
+          type="text"
+          class="mv-search-in"
+          placeholder="筛选模块名称或路径…"
+        />
+        <button v-if="modFilter" class="mv-clear-btn" title="清除筛选" @click="modFilter = ''">
+          <Icon name="x" :size="11" />
+        </button>
+      </div>
+
+      <div class="mv-scroll">
+        <div v-if="modLoading" class="mv-empty">
+          <span class="mv-dots"><i /><i /><i /></span>
+          <span>{{ t("mv.modLoading") }}</span>
+        </div>
+        <div v-else-if="modTree.length === 0" class="mv-empty-box">
+          <div>{{ t("mv.modEmpty") }}</div>
+          <button class="emd-btn emd-btn-sm" @click="loadModTree">重新扫描 pom.xml</button>
+        </div>
+
+        <template v-else>
+          <!-- 1. 配置文件（Profiles，对标 IDEA 顶部分组） -->
+          <div v-if="allProfiles.length" class="mv-group">
+            <button class="mv-node mv-node-root" @click="profilesOpen = !profilesOpen">
+              <Icon :name="profilesOpen ? 'chevron-down' : 'chevron-right'" :size="12" class="mv-chev" />
+              <Icon name="sliders" :size="12" class="mv-ic-muted" />
+              <span class="mv-node-name">配置文件 (Profiles)</span>
+              <span v-if="selectedProfiles.length" class="mv-badge is-accent">
+                已选 {{ selectedProfiles.length }}
+              </span>
+            </button>
+            <div v-if="profilesOpen" class="mv-children">
+              <label
+                v-for="p in allProfiles"
+                :key="p"
+                class="mv-profile-row"
+                :title="'勾选后所有 Maven 命令自动附带 -P' + p"
+              >
+                <input
+                  type="checkbox"
+                  :checked="selectedProfiles.includes(p)"
+                  @change="toggleProfile(p)"
+                />
+                <span class="mv-profile-name">{{ p }}</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- 2. 递归 Maven 模块树（对标 IDEA：父 pom / 共享目录自动嵌套子模块） -->
+          <MavenTreeNode
+            v-for="node in filteredTree"
+            :key="node.key"
+            :node="node"
+            :open-mods="openMods"
+            :open-secs="openSecs"
+            :open-plugins="openPlugins"
+            :mod-deps-map="modDepsMap"
+            :mod-deps-loading="modDepsLoading"
+            :force-expand="!!modFilter.trim()"
+            @toggle-mod="toggleMod"
+            @toggle-sec="toggleSec"
+            @toggle-plugin="togglePlugin"
+            @toggle-deps="toggleModDeps"
+            @exec-goal="execGoal"
+            @open-pom="openPom"
+            @show-mod-menu="showModMenu"
+            @show-goal-menu="showGoalMenu"
+            @inspect-deps="inspectModuleDepTree"
+            @copy="copyText"
+          />
+        </template>
+      </div>
+    </template>
+
+    <!-- 视图 B：完整依赖树（mvn dependency:tree，保留冲突标红 + 一键排除 + AI 分析） -->
+    <template v-else>
       <div class="mv-filter">
-        <select v-if="projectModules.length > 0" v-model="selectedModule" class="mv-module-select" @change="load">
+        <select v-if="depModuleOptions.length > 0" v-model="selectedModule" class="mv-module-select" @change="loadDeps">
           <option value="">{{ t("mv.rootModule") }}</option>
-          <option v-for="m in projectModules" :key="m.path" :value="m.path">{{ m.name }}</option>
+          <option v-for="m in depModuleOptions" :key="m.path" :value="m.path">{{ m.name }}</option>
         </select>
         <input v-model="filter" type="text" class="mv-filter-input" :placeholder="t('mv.filterPh')" />
         <label class="mv-only-conflict">
@@ -55,9 +228,15 @@
 
       <div class="mv-tree">
         <div v-if="error" class="mv-error">{{ error }}</div>
-        <div v-else-if="loading" class="mv-empty">{{ t("mv.loading") }}</div>
-        <div v-else-if="flatNodes.length === 0" class="mv-empty">
-          {{ modules.length === 0 ? t("mv.empty") : t("mv.noMatch") }}
+        <div v-else-if="loading" class="mv-empty">
+          <span class="mv-dots"><i /><i /><i /></span>
+          <span>{{ t("mv.loading") }}</span>
+        </div>
+        <div v-else-if="flatNodes.length === 0" class="mv-empty-box">
+          <div>{{ modules.length === 0 ? t("mv.empty") : t("mv.noMatch") }}</div>
+          <button v-if="modules.length === 0" class="emd-btn emd-btn-sm" @click="loadDeps">
+            运行 mvn dependency:tree
+          </button>
         </div>
         <template v-else>
           <div v-for="node in flatNodes" :key="node.node.gav + node.idx" class="mv-row-wrap">
@@ -65,7 +244,7 @@
               class="emd-tree-item mv-row"
               :style="{ paddingLeft: 6 + node.node.depth * 12 + 'px' }"
               :title="node.node.gav"
-              @contextmenu.prevent="showMenu($event, node)"
+              @contextmenu.prevent="showDepMenu($event, node)"
             >
               <span class="mv-art">{{ node.node.artifact }}</span>
               <span class="mv-ver" :class="{ 'is-conflict': node.node.conflict_with }">
@@ -73,48 +252,11 @@
               </span>
               <span v-if="node.node.scope" class="mv-scope">{{ node.node.scope }}</span>
               <span v-if="node.node.conflict_with" class="mv-conflict" :title="t('mv.conflictTip')">
-                ⚠ {{ node.node.conflict_with }}
+                <Icon name="alert-triangle" :size="11" /> {{ node.node.conflict_with }}
               </span>
             </div>
           </div>
         </template>
-      </div>
-    </template>
-
-    <!-- 模块结构视图（B4 离线解析 pom.xml，不依赖 mvn） -->
-    <template v-else>
-      <div class="mv-modlist">
-        <div v-if="modLoading" class="mv-empty">{{ t("mv.modLoading") }}</div>
-        <div v-else-if="modTree.length === 0" class="mv-empty">{{ t("mv.modEmpty") }}</div>
-        <template v-else>
-          <div
-            v-for="m in modTree"
-            :key="m.rel_path"
-            class="mv-modrow"
-            :style="{ paddingLeft: 6 + m.depth * 14 + 'px' }"
-            :title="m.rel_path + ' · ' + m.group_id"
-            @click="viewModuleDeps(m)"
-            @contextmenu.prevent="showModMenu($event, m)"
-          >
-            <Icon name="package" :size="12" class="mv-mod-icon" />
-            <span class="mv-mod-art">{{ m.artifact_id || m.rel_path }}</span>
-            <span class="mv-mod-ver">{{ m.version || "—" }}</span>
-            <span v-if="m.packaging" class="mv-scope">{{ m.packaging }}</span>
-            <span v-if="m.is_boot_app" class="mv-mod-boot" :title="t('mv.modBoot')">
-              {{ t("mv.modBoot") }}
-            </span>
-            <span v-if="m.dep_count" class="mv-mod-meta">{{ m.dep_count }}</span>
-            <span v-if="m.error" class="mv-mod-err" :title="m.error">{{ t("mv.modParseErr") }}</span>
-          </div>
-        </template>
-        <div class="mv-moddeps" v-if="modDeps.length">
-          <div class="mv-moddeps-h">{{ modDepsTitle }}</div>
-          <div v-for="(d, i) in modDeps" :key="i" class="mv-moddep">
-            <span class="mv-moddep-ga">{{ d.group_id }}:{{ d.artifact_id }}</span>
-            <span class="mv-moddep-v">{{ d.version || "—" }}</span>
-            <span v-if="d.scope && d.scope !== 'compile'" class="mv-scope">{{ d.scope }}</span>
-          </div>
-        </div>
       </div>
     </template>
 
@@ -131,40 +273,347 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import Icon from "../common/Icon.vue";
 import DropdownMenu, { type DropItem } from "../common/DropdownMenu.vue";
+import MavenTreeNode from "./MavenTreeNode.vue";
+import { buildMavenTree, filterMavenTree } from "./mavenTree";
 import { api } from "../../ipc/tauri";
 import type { DepNode, ModuleTree, PomDep, PomModuleNode, ProjectModule } from "../../types";
 import { useAgentStore } from "../../stores/agent";
+import { useConsoleStore } from "../../stores/console";
+import { useEditorStore } from "../../stores/editor";
 import { useUiStore } from "../../stores/ui";
+import { useVaultStore } from "../../stores/vault";
 import { t, tf } from "../../i18n";
 
-const agent = useAgentStore();
-const ui = useUiStore();
+const OPTS_KEY = "easyide-maven-opts";
+const RECENT_KEY = "easyide-maven-recent-goals";
 
+const agent = useAgentStore();
+const consoleStore = useConsoleStore();
+const editor = useEditorStore();
+const ui = useUiStore();
+const vault = useVaultStore();
+
+// ---- 全局 Maven 选项（对标 IDEA Skip Tests / Offline / Update Snapshots） ----
+interface MavenOpts {
+  skipTests: boolean;
+  offline: boolean;
+  updateSnapshots: boolean;
+}
+
+function loadOpts(): MavenOpts {
+  try {
+    const raw = JSON.parse(localStorage.getItem(OPTS_KEY) || "{}");
+    return {
+      skipTests: typeof raw.skipTests === "boolean" ? raw.skipTests : true,
+      offline: typeof raw.offline === "boolean" ? raw.offline : false,
+      updateSnapshots: typeof raw.updateSnapshots === "boolean" ? raw.updateSnapshots : false,
+    };
+  } catch {
+    return { skipTests: true, offline: false, updateSnapshots: false };
+  }
+}
+
+function loadRecent(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+    return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string").slice(0, 8) : [];
+  } catch {
+    return [];
+  }
+}
+
+const opts = reactive<MavenOpts>(loadOpts());
+const recentGoals = ref<string[]>(loadRecent());
+
+function toggleOpt(key: keyof MavenOpts) {
+  opts[key] = !opts[key];
+  try {
+    localStorage.setItem(OPTS_KEY, JSON.stringify(opts));
+  } catch {
+    /* 忽略配额异常 */
+  }
+}
+
+function pushRecentGoal(goal: string) {
+  const clean = goal.trim();
+  if (!clean) return;
+  recentGoals.value = [clean, ...recentGoals.value.filter((x) => x !== clean)].slice(0, 8);
+  try {
+    localStorage.setItem(RECENT_KEY, JSON.stringify(recentGoals.value));
+  } catch {
+    /* 忽略 */
+  }
+}
+
+// ---- 双视图：默认进入 IDEA 风格「项目与命令」，秒开无需等待 mvn ----
+type View = "tree" | "deps";
+const view = ref<View>("tree");
+
+const modTree = ref<PomModuleNode[]>([]);
+const modLoading = ref(false);
+const modFilter = ref("");
+const goalBarOpen = ref(false);
+const customModule = ref(".");
+const customGoal = ref("clean install");
+
+// 展开状态
+const profilesOpen = ref(false);
+const selectedProfiles = ref<string[]>([]);
+const openMods = ref<Set<string>>(new Set());
+const openSecs = ref<Set<string>>(new Set());
+const openPlugins = ref<Set<string>>(new Set());
+
+// 每个模块懒加载的 pom 依赖明细
+const modDepsMap = reactive<Record<string, PomDep[]>>({});
+const modDepsLoading = reactive<Record<string, boolean>>({});
+
+// 依赖树视图状态
 const modules = ref<ModuleTree[]>([]);
 const loading = ref(false);
 const error = ref("");
 const filter = ref("");
 const onlyConflict = ref(false);
-/** 多模块选择（V3-P1：maven_dep_tree 支持模块参数） */
 const projectModules = ref<ProjectModule[]>([]);
 const selectedModule = ref("");
+const depsLoadedOnce = ref(false);
 
-// ---- B4 双视图 ----
-type View = "deps" | "mods";
-const view = ref<View>("deps");
-/** 离线模块树（B4：沿 <modules> 递归解析，不依赖 mvn，秒开） */
-const modTree = ref<PomModuleNode[]>([]);
-const modLoading = ref(false);
-/** 点击某个模块后展开的离线依赖明细 */
-const modDeps = ref<PomDep[]>([]);
-const modDepsTitle = ref("");
+// ---- Profiles 聚合 ----
+const allProfiles = computed<string[]>(() => {
+  const set = new Set<string>();
+  for (const m of modTree.value) {
+    for (const p of m.profiles ?? []) set.add(p);
+  }
+  return [...set].sort();
+});
+
+function toggleProfile(p: string) {
+  if (selectedProfiles.value.includes(p)) {
+    selectedProfiles.value = selectedProfiles.value.filter((x) => x !== p);
+  } else {
+    selectedProfiles.value = [...selectedProfiles.value, p];
+  }
+}
+
+const activeFlagSummary = computed(() => {
+  const parts: string[] = [];
+  if (opts.skipTests) parts.push("-DskipTests");
+  if (opts.offline) parts.push("-o");
+  if (opts.updateSnapshots) parts.push("-U");
+  if (selectedProfiles.value.length) parts.push(`-P${selectedProfiles.value.join(",")}`);
+  return parts.join(" ");
+});
+
+const moduleTree = computed(() => buildMavenTree(modTree.value));
+const filteredTree = computed(() => filterMavenTree(moduleTree.value, modFilter.value));
+
+const depModuleOptions = computed(() => {
+  if (projectModules.value.length) return projectModules.value;
+  return modTree.value
+    .filter((m) => m.rel_path !== ".")
+    .map((m) => ({ name: m.artifact_id || m.rel_path, path: m.rel_path, kind: "maven", entry: "", port: 0 }));
+});
+
+// ---- 树节点展开控制 ----
+function toggleMod(key: string) {
+  const next = new Set(openMods.value);
+  if (next.has(key)) {
+    next.delete(key);
+  } else {
+    next.add(key);
+    // 叶子模块首次展开默认打开「生命周期」；父模块/目录分组优先展示清晰层级与子模块
+    if (!key.startsWith("dir:")) {
+      const hasChildren = modTree.value.some((m) => m.parent === key);
+      if (!hasChildren && ![...openSecs.value].some((k) => k.startsWith(`${key}::`))) {
+        const sNext = new Set(openSecs.value);
+        sNext.add(`${key}::lifecycle`);
+        openSecs.value = sNext;
+      }
+    }
+  }
+  openMods.value = next;
+}
+
+function isSecOpen(rel: string, sec: string): boolean {
+  return openSecs.value.has(`${rel}::${sec}`);
+}
+
+function toggleSec(rel: string, sec: string) {
+  const key = `${rel}::${sec}`;
+  const next = new Set(openSecs.value);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  openSecs.value = next;
+}
+
+function togglePlugin(rel: string, plKey: string) {
+  const key = `${rel}::${plKey}`;
+  const next = new Set(openPlugins.value);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  openPlugins.value = next;
+}
+
+function collapseAll() {
+  profilesOpen.value = false;
+  openMods.value = new Set();
+  openSecs.value = new Set();
+  openPlugins.value = new Set();
+}
+
+async function toggleModDeps(m: PomModuleNode) {
+  const opening = !isSecOpen(m.rel_path, "deps");
+  toggleSec(m.rel_path, "deps");
+  if (!opening || modDepsMap[m.rel_path]) return;
+  modDepsLoading[m.rel_path] = true;
+  try {
+    modDepsMap[m.rel_path] = await api.mavenModuleDeps(m.rel_path === "." ? null : m.rel_path);
+  } catch (e) {
+    modDepsMap[m.rel_path] = [];
+    ui.notify(`读取依赖失败：${e}`, "error");
+  } finally {
+    modDepsLoading[m.rel_path] = false;
+  }
+}
+
+// ---- 命令拼接与执行（走 buildGoalRun，无 Windows 引号转义问题，直连底部控制台） ----
+function buildFullGoal(baseGoal: string): string {
+  const tokens = baseGoal.trim().split(/\s+/).filter(Boolean);
+  const hasFlag = (prefix: string) => tokens.some((tk) => tk === prefix || tk.startsWith(prefix + "="));
+  // 显式跑 test / surefire:test 时不强塞 -DskipTests
+  const isExplicitTest = tokens.includes("test") || tokens.some((tk) => tk.includes("surefire:test"));
+  if (opts.skipTests && !isExplicitTest && !hasFlag("-DskipTests") && !hasFlag("-Dmaven.test.skip")) {
+    tokens.push("-DskipTests");
+  }
+  if (opts.offline && !tokens.includes("-o") && !tokens.includes("--offline")) {
+    tokens.push("-o");
+  }
+  if (opts.updateSnapshots && !tokens.includes("-U") && !tokens.includes("--update-snapshots")) {
+    tokens.push("-U");
+  }
+  if (selectedProfiles.value.length && !tokens.some((tk) => tk.startsWith("-P"))) {
+    tokens.push(`-P${selectedProfiles.value.join(",")}`);
+  }
+  return tokens.join(" ");
+}
+
+async function execGoal(m: PomModuleNode, baseGoal: string, background = false, readyPattern?: string) {
+  const fullGoal = buildFullGoal(baseGoal);
+  const dir = m.rel_path === "." ? "" : m.rel_path;
+  const label = `Maven ${m.artifact_id || m.rel_path}: ${baseGoal}`;
+  try {
+    const res = await api.buildGoalRun({
+      kind: "maven",
+      dir,
+      goal: fullGoal,
+      custom: true,
+    });
+    consoleStore.trackSpawned(res.id, res.command, {
+      pid: res.pid,
+      label,
+      background,
+      readyPattern,
+    });
+    ui.consoleTab = "output";
+    ui.consoleVisible = true;
+    ui.notify(`已启动：${label}`, "info");
+  } catch (e) {
+    ui.notify(String(e), "error");
+  }
+}
+
+function runCustomGoal() {
+  const goal = customGoal.value.trim();
+  if (!goal) return;
+  const target =
+    modTree.value.find((m) => m.rel_path === customModule.value) ??
+    modTree.value[0] ??
+    ({ rel_path: ".", artifact_id: "root" } as PomModuleNode);
+  pushRecentGoal(goal);
+  const isBg = /(?:spring-boot|tomcat7?|jetty):run\b/.test(goal);
+  void execGoal(target, goal, isBg);
+}
+
+function runQuickCustom(goal: string) {
+  customGoal.value = goal;
+  runCustomGoal();
+}
+
+function runInTerminal(m: PomModuleNode, baseGoal?: string) {
+  const fullGoal = baseGoal ? buildFullGoal(baseGoal) : "";
+  const dir = m.rel_path === "." ? "" : m.rel_path;
+  const cmd = dir
+    ? fullGoal
+      ? `mvn -f ${dir}/pom.xml ${fullGoal}`
+      : `cd ${dir}`
+    : fullGoal
+      ? `mvn ${fullGoal}`
+      : "mvn -v";
+  window.dispatchEvent(new CustomEvent("emd-terminal-run", { detail: cmd }));
+  ui.consoleTab = "terminal";
+  ui.consoleVisible = true;
+}
+
+function openPom(m: PomModuleNode) {
+  const pomPath = m.rel_path === "." ? "pom.xml" : `${m.rel_path}/pom.xml`;
+  void editor.openNote(pomPath);
+}
+
+function copyText(text: string) {
+  void navigator.clipboard.writeText(text);
+  ui.notify(`已复制：${text}`, "success");
+}
+
+function inspectModuleDepTree(m: PomModuleNode) {
+  selectedModule.value = m.rel_path === "." ? "" : m.rel_path;
+  view.value = "deps";
+  void loadDeps();
+}
+
+// ---- 数据加载 ----
+async function loadModTree() {
+  modLoading.value = true;
+  try {
+    const list = await api.mavenModuleTree();
+    modTree.value = list;
+    // 清空过期模块依赖缓存
+    for (const k of Object.keys(modDepsMap)) delete modDepsMap[k];
+    if (list.length) {
+      if (!list.some((m) => m.rel_path === customModule.value)) {
+        customModule.value = list[0].rel_path;
+      }
+      // 首次打开：自动展开含子模块的父节点 / 目录分组，让左侧父子层次立即可见；全平级时展开前两个模块
+      if (openMods.value.size === 0) {
+        const treeRoots = moduleTree.value;
+        const parents = treeRoots.filter((n) => n.children.length > 0);
+        const mSet = new Set<string>();
+        const sSet = new Set<string>();
+        if (parents.length > 0) {
+          for (const p of parents) {
+            mSet.add(p.key);
+          }
+        } else {
+          for (const r of treeRoots.slice(0, 2)) {
+            mSet.add(r.key);
+            if (r.module) sSet.add(`${r.module.rel_path}::lifecycle`);
+          }
+        }
+        openMods.value = mSet;
+        openSecs.value = sSet;
+      }
+    }
+  } catch (e) {
+    modTree.value = [];
+    ui.notify(String(e), "error");
+  } finally {
+    modLoading.value = false;
+  }
+}
 
 interface FlatNode {
   node: DepNode;
-  /** 根→此节点的父链（不含根），用于定位"挂在哪个直接依赖下"以生成排除 */
   parents: DepNode[];
   idx: number;
 }
@@ -183,18 +632,13 @@ const flatNodes = computed<FlatNode[]>(() => {
     if (hit && node.depth > 0) {
       out.push({ node, parents: [...parents], idx: idx++ });
     }
-    if (q || onlyConflict.value) {
-      // 过滤态：仍递归找匹配项（父子展示可能断开，可接受）
-    }
     const next = [...parents, node];
     for (const c of node.children) walk(c, node.depth === 0 ? [] : next);
   }
   return out.slice(0, 500);
 });
 
-const conflictCount = computed(
-  () => countConflicts(modules.value.map((m) => m.root)),
-);
+const conflictCount = computed(() => countConflicts(modules.value.map((m) => m.root)));
 
 function countConflicts(nodes: DepNode[]): number {
   let n = 0;
@@ -206,9 +650,10 @@ function countConflicts(nodes: DepNode[]): number {
   return n;
 }
 
-async function load() {
+async function loadDeps() {
   loading.value = true;
   error.value = "";
+  depsLoadedOnce.value = true;
   try {
     modules.value = await api.mavenDepTree(selectedModule.value || null);
   } catch (e) {
@@ -219,103 +664,131 @@ async function load() {
   }
 }
 
-/** 刷新按钮按当前视图刷对应数据（离线树很轻，但显式刷新语义更清楚） */
+function switchToDeps() {
+  view.value = "deps";
+  if (!depsLoadedOnce.value && !loading.value) {
+    void loadDeps();
+  }
+}
+
 function loadCurrent() {
-  return view.value === "mods" ? loadModTree() : load();
+  return view.value === "tree" ? loadModTree() : loadDeps();
 }
 
-// ---- B4 模块结构（离线） ----
-
-/** 首次切到模块视图时才拉取，之后缓存；离线解析很轻，但也不必每次点击都跑 */
-async function switchToModules() {
-  view.value = "mods";
-  if (modTree.value.length) return;
-  await loadModTree();
-}
-
-async function loadModTree() {
-  modLoading.value = true;
-  try {
-    modTree.value = await api.mavenModuleTree();
-  } catch (e) {
-    // 离线通道失败不应让面板变白板：降级为空 + 提示
-    modTree.value = [];
-    modLoading.value = false;
-    ui.notify(String(e), "error");
-    return;
-  }
-  modLoading.value = false;
-}
-
-async function viewModuleDeps(m: PomModuleNode) {
-  modDepsTitle.value = `${m.artifact_id || m.rel_path} (${m.rel_path})`;
-  try {
-    modDeps.value = await api.mavenModuleDeps(m.rel_path === "." ? null : m.rel_path);
-  } catch (e) {
-    modDeps.value = [];
-    ui.notify(String(e), "error");
-  }
-}
-
-// ---- 右键操作 ----
+// ---- 右键菜单（模块 / 单个 Goal / 依赖树节点） ----
 const menu = reactive({
   visible: false,
   x: 0,
   y: 0,
-  target: null as FlatNode | null,
+  depTarget: null as FlatNode | null,
   modTarget: null as PomModuleNode | null,
+  goalTarget: null as { mod: PomModuleNode; goal: string } | null,
 });
 
-function showMenu(ev: MouseEvent, node: FlatNode) {
+function showDepMenu(ev: MouseEvent, node: FlatNode) {
   menu.x = ev.clientX;
   menu.y = ev.clientY;
-  menu.target = node;
+  menu.depTarget = node;
   menu.modTarget = null;
+  menu.goalTarget = null;
   menu.visible = true;
 }
 
 function showModMenu(ev: MouseEvent, m: PomModuleNode) {
   menu.x = ev.clientX;
   menu.y = ev.clientY;
-  menu.target = null;
+  menu.depTarget = null;
   menu.modTarget = m;
+  menu.goalTarget = null;
+  menu.visible = true;
+}
+
+function showGoalMenu(ev: MouseEvent, mod: PomModuleNode, goal: string) {
+  menu.x = ev.clientX;
+  menu.y = ev.clientY;
+  menu.depTarget = null;
+  menu.modTarget = null;
+  menu.goalTarget = { mod, goal };
   menu.visible = true;
 }
 
 const menuItems = computed<DropItem[]>(() => {
+  if (menu.goalTarget) {
+    return [
+      { key: "goal-run", label: `在输出控制台运行：${menu.goalTarget.goal}`, icon: "play" },
+      { key: "goal-term", label: "在集成终端中执行", icon: "terminal" },
+      { key: "goal-fill", label: "填入自定义命令栏编辑", icon: "pencil" },
+      { key: "goal-copy", label: "复制完整 mvn 命令", icon: "copy" },
+    ];
+  }
   if (menu.modTarget) {
-    const items: DropItem[] = [{ key: "mod-deps", label: t("mv.modDepsOf"), icon: "package" }];
-    if (menu.modTarget.is_boot_app) {
-      items.push({ key: "mod-run", label: t("mv.modBootRun"), icon: "play" });
+    const m = menu.modTarget;
+    const items: DropItem[] = [
+      { key: "mod-install", label: "执行 clean install", icon: "download" },
+      { key: "mod-package", label: "执行 clean package", icon: "package" },
+      { key: "mod-compile", label: "执行 clean compile", icon: "hammer" },
+      { key: "sep-1", label: "", separator: true },
+      { key: "mod-pom", label: "打开 pom.xml", icon: "file-code" },
+      { key: "mod-deptree", label: "查看模块依赖树（分析冲突）", icon: "layers" },
+      { key: "mod-term", label: "在集成终端打开目录", icon: "terminal" },
+    ];
+    if (m.is_boot_app) {
+      items.unshift({ key: "mod-boot", label: "启动 Spring Boot (spring-boot:run)", icon: "rocket" });
+    } else if (m.has_tomcat || m.packaging === "war") {
+      items.unshift({ key: "mod-tomcat", label: "启动 Tomcat (tomcat7:run)", icon: "rocket" });
     }
     return items;
   }
   return [
-    { key: "copy", label: t("mv.copyGav") },
+    { key: "copy", label: t("mv.copyGav"), icon: "copy" },
     { key: "exclude", label: t("mv.exclude"), icon: "x" },
-    { key: "ai", label: t("mv.aiAnalyze"), icon: "play" },
+    { key: "ai", label: t("mv.aiAnalyze"), icon: "zap" },
   ];
 });
 
 async function onMenuSelect(key: string) {
   menu.visible = false;
-  const mod = menu.modTarget;
-  if (mod) {
-    if (key === "mod-deps") {
-      await viewModuleDeps(mod);
-    } else if (key === "mod-run") {
-      // 交给 AI 决定命令形态（不同项目可能是 spring-boot:run / java -jar），这里只给足上下文
-      agent.openPanel();
-      void agent.run(
-        `请启动 Maven 模块 ${mod.rel_path}（artifactId=${mod.artifact_id}）。它含 spring-boot-maven-plugin，请用 mvn spring-boot:run 在该模块目录下启动，并把进程放在后台运行、不要等待退出。`,
-      );
+  if (menu.goalTarget) {
+    const { mod, goal } = menu.goalTarget;
+    if (key === "goal-run") {
+      void execGoal(mod, goal);
+    } else if (key === "goal-term") {
+      runInTerminal(mod, goal);
+    } else if (key === "goal-fill") {
+      customModule.value = mod.rel_path;
+      customGoal.value = buildFullGoal(goal);
+      goalBarOpen.value = true;
+    } else if (key === "goal-copy") {
+      const f = mod.rel_path === "." ? "" : `-f ${mod.rel_path}/pom.xml `;
+      copyText(`mvn ${f}${buildFullGoal(goal)}`);
     }
     return;
   }
-  const target = menu.target;
+  if (menu.modTarget) {
+    const mod = menu.modTarget;
+    if (key === "mod-boot") {
+      void execGoal(mod, "spring-boot:run", true, "Started\\s+\\S+\\s+in\\s+[0-9.]+\\s+seconds");
+    } else if (key === "mod-tomcat") {
+      void execGoal(mod, "tomcat7:run", true, "Starting ProtocolHandler|Server startup in");
+    } else if (key === "mod-install") {
+      void execGoal(mod, "clean install");
+    } else if (key === "mod-package") {
+      void execGoal(mod, "clean package");
+    } else if (key === "mod-compile") {
+      void execGoal(mod, "clean compile");
+    } else if (key === "mod-pom") {
+      openPom(mod);
+    } else if (key === "mod-deptree") {
+      inspectModuleDepTree(mod);
+    } else if (key === "mod-term") {
+      runInTerminal(mod);
+    }
+    return;
+  }
+  const target = menu.depTarget;
   if (!target) return;
   if (key === "copy") {
-    void navigator.clipboard.writeText(target.node.gav);
+    copyText(target.node.gav);
   } else if (key === "exclude") {
     await applyExclusion(target);
   } else if (key === "ai") {
@@ -331,44 +804,62 @@ function chainText(target: FlatNode): string {
   return names.join(" → ");
 }
 
-/** 一键排除：exclusion 加到引入链上的第一个直接依赖（深度 1）里 */
 async function applyExclusion(target: FlatNode) {
   const direct = [...target.parents].reverse().find((p) => p.depth === 1);
   if (!direct) {
-    alert(t("mv.noDirectDep"));
+    ui.notify(t("mv.noDirectDep"), "info");
     return;
   }
   const excl =
-    target.parents.length > 1
-      ? target.parents[target.parents.length - 1] // 排除"直接拉入冲突版本的上一级"
-      : target.node;
-  const ok = confirm(
+    target.parents.length > 1 ? target.parents[target.parents.length - 1] : target.node;
+  const ok = await ui.confirm(
     tf("mv.confirmExclude", {
       dep: `${direct.group}:${direct.artifact}`,
       excl: `${excl.group}:${excl.artifact}`,
     }),
+    { title: "排除传递依赖" },
   );
   if (!ok) return;
   try {
-    await api.mavenApplyExclusion(direct.group, direct.artifact, excl.group, excl.artifact, selectedModule.value || null);
-    alert(t("mv.excludeDone"));
+    await api.mavenApplyExclusion(
+      direct.group,
+      direct.artifact,
+      excl.group,
+      excl.artifact,
+      selectedModule.value || null,
+    );
+    ui.notify(t("mv.excludeDone"), "success");
   } catch (e) {
-    alert(String(e));
+    ui.notify(String(e), "error");
   }
 }
 
-onMounted(async () => {
+async function initPanel() {
   try {
     const model = await api.projectDetect();
-    // project_model 会把含 spring-boot-maven-plugin 的模块细分为 "maven-spring-boot"，
-    // 它仍是 Maven 模块，用 startsWith 才能都收进来（旧写法 startsWith("maven") 亦可，此处显式化）
-    projectModules.value = (model.modules || []).filter(
+    projectModules.value = model.modules.filter(
       (m) => !m.kind || m.kind === "maven" || m.kind === "maven-spring-boot",
     );
   } catch {
     projectModules.value = [];
   }
-  await load();
+  await loadModTree();
+}
+
+watch(
+  () => vault.root,
+  () => {
+    openMods.value = new Set();
+    openSecs.value = new Set();
+    openPlugins.value = new Set();
+    modules.value = [];
+    depsLoadedOnce.value = false;
+    void initPanel();
+  },
+);
+
+onMounted(() => {
+  void initPanel();
 });
 </script>
 
@@ -378,229 +869,355 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  font-size: var(--font-ui-size);
 }
-.mv-count {
-  color: var(--text-faint);
-  font-size: var(--font-ui-smaller);
-}
-.mv-conflict-badge {
-  background: rgba(233, 49, 71, 0.14);
-  color: var(--text-error);
-  border-radius: var(--radius-s);
-  padding: 0 5px;
-  font-size: 10px;
-  font-weight: 700;
-}
-.mv-tool-btn {
-  width: 22px;
-  height: 22px;
+
+/* 顶部 IDEA 工具栏 */
+.mv-toolbar {
   display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  flex-shrink: 0;
+}
+.mv-tbtn {
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   border-radius: var(--radius-s);
   color: var(--text-muted);
+  transition: background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
 }
-.mv-tool-btn:hover:not(:disabled) {
+.mv-tbtn:hover:not(:disabled) {
   background: var(--background-modifier-hover);
   color: var(--text-normal);
 }
-.mv-tool-btn:disabled {
-  opacity: 0.5;
+.mv-tbtn.is-on {
+  background: var(--background-modifier-active-hover);
+  color: var(--interactive-accent);
 }
-.is-spin {
-  animation: mv-spin var(--anim-loop) linear infinite;
+.mv-tbtn:disabled {
+  opacity: 0.45;
 }
-@keyframes mv-spin {
-  to {
-    transform: rotate(360deg);
-  }
+.mv-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--background-modifier-border);
+  margin: 0 2px;
 }
-.mv-filter {
+.mv-spacer {
+  flex: 1;
+}
+.mv-flag-btn {
+  height: 24px;
+  padding: 0 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  transition: background var(--anim-hover), color var(--anim-hover), border-color var(--anim-hover), transform var(--anim-press);
+}
+.mv-flag-btn:hover {
+  color: var(--text-normal);
+  border-color: var(--background-modifier-border-hover);
+}
+.mv-flag-btn.is-on {
+  border-color: var(--interactive-accent);
+  color: var(--interactive-accent);
+  background: var(--background-modifier-active-hover);
+  font-weight: 600;
+}
+
+/* 视图页签 */
+.mv-viewtabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 6px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  flex-shrink: 0;
+}
+.mv-viewtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 9px;
+  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+  font-size: var(--font-ui-size);
+  white-space: nowrap;
+  transition: color var(--anim-hover), border-color var(--anim-hover), transform var(--anim-press);
+}
+.mv-viewtab:hover {
+  color: var(--text-normal);
+}
+.mv-viewtab.is-active {
+  color: var(--text-normal);
+  border-bottom-color: var(--interactive-accent);
+  font-weight: 600;
+}
+.mv-tab-count {
+  font-size: 10px;
+  color: var(--text-faint);
+}
+.mv-conflict-badge {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--text-error);
+  color: var(--text-on-accent);
+}
+.mv-flag-summary {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 120px;
+}
+
+/* 自定义命令输入栏 */
+.mv-goal-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  flex-shrink: 0;
+}
+.mv-goal-row {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.mv-goal-mod {
+  max-width: 108px;
+  height: 28px;
+  font-size: var(--font-ui-smaller);
+  padding: 0 5px;
+}
+.mv-goal-in {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  font-size: var(--font-ui-smaller);
+  font-family: var(--font-mono);
+  padding: 0 7px;
+}
+.mv-goal-run {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-s);
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  transition: opacity var(--anim-hover), transform var(--anim-press);
+}
+.mv-goal-run:disabled {
+  opacity: 0.4;
+}
+.mv-recent {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.mv-recent-chip {
+  height: 23px;
+  padding: 0 7px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--font-ui-smaller);
+  transition: background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
+}
+.mv-recent-chip:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+/* 模块筛选 */
+.mv-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  flex-shrink: 0;
+}
+.mv-search-ic {
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+.mv-search-in {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  font-size: var(--font-ui-smaller);
+}
+.mv-search-in:focus {
+  outline: none;
+}
+.mv-clear-btn {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-s);
+  color: var(--text-faint);
+}
+.mv-clear-btn:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+/* 主树滚动区 */
+.mv-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 0 12px;
+}
+.mv-group {
+  border-bottom: 1px solid var(--background-modifier-border);
+  padding-bottom: 4px;
+  margin-bottom: 4px;
+}
+.mv-node {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  text-align: left;
+  color: var(--text-normal);
+  border-radius: var(--radius-s);
+  cursor: pointer;
+  transition: background var(--anim-hover), transform var(--anim-press);
+}
+.mv-node:hover {
+  background: var(--background-modifier-hover);
+}
+.mv-chev {
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+.mv-ic-muted {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.mv-ic-accent {
+  color: var(--interactive-accent);
+  flex-shrink: 0;
+}
+.mv-node-name {
+  font-size: var(--font-ui-smaller);
+  font-weight: 600;
+}
+.mv-badge {
+  margin-left: auto;
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: var(--radius-s);
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+}
+.mv-badge.is-accent {
+  color: var(--interactive-accent);
+}
+
+/* Profiles */
+.mv-children {
+  padding: 2px 8px 2px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mv-profile-row {
   display: flex;
   align-items: center;
   gap: 6px;
+  padding: 2px 4px;
+  border-radius: var(--radius-s);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.mv-profile-row:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+.mv-profile-name {
+  font-family: var(--font-mono);
+}
+
+/* 依赖树视图 */
+.mv-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
   padding: 6px 8px;
+  align-items: center;
   border-bottom: 1px solid var(--background-modifier-border);
   flex-shrink: 0;
+}
+.mv-module-select {
+  width: 100%;
+  height: 24px;
+  font-size: var(--font-ui-smaller);
 }
 .mv-filter-input {
   flex: 1;
   min-width: 0;
   height: 24px;
-  font-size: var(--font-ui-size);
-}
-.mv-module-select {
-  height: 24px;
-  max-width: 120px;
   font-size: var(--font-ui-smaller);
-  color: var(--text-normal);
-  background: var(--background-primary);
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--radius-s);
 }
 .mv-only-conflict {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 4px;
-  color: var(--text-muted);
   font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
   white-space: nowrap;
   cursor: pointer;
 }
 .mv-tree {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 4px 6px;
-}
-
-/* ---- B4 双视图 ---- */
-.mv-viewtabs {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 4px 6px 0;
-  border-bottom: 1px solid var(--background-modifier-border);
-  flex-shrink: 0;
-}
-.mv-viewtab {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 9px;
-  font-size: var(--font-ui-smaller);
-  color: var(--text-muted);
-  border-radius: var(--radius-s) var(--radius-s) 0 0;
-  position: relative;
-}
-.mv-viewtab:hover:not(.is-active) {
-  background: var(--background-modifier-hover);
-  color: var(--text-normal);
-}
-.mv-viewtab.is-active {
-  color: var(--text-normal);
-  font-weight: 600;
-  background: var(--background-secondary);
-}
-/* 选中下划线用 inset 阴影，避免撑高元素导致 tab 行跳动 */
-.mv-viewtab.is-active::after {
-  content: "";
-  position: absolute;
-  left: 6px;
-  right: 6px;
-  bottom: -1px;
-  height: 2px;
-  border-radius: 1px;
-  background: var(--accent, var(--text-accent));
-}
-.mv-viewtabs .mv-tool-btn {
-  margin-left: auto;
-}
-.mv-tab-count {
-  color: var(--text-faint);
-  font-size: 10px;
-}
-
-.mv-modlist {
-  flex: 1;
-  overflow-y: auto;
-  padding: 4px 6px;
-}
-.mv-modrow {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 24px;
-  border-radius: var(--radius-s);
-  font-size: var(--font-ui-size);
-  cursor: pointer;
-}
-.mv-modrow:hover {
-  background: var(--background-modifier-hover);
-}
-.mv-mod-icon {
-  color: var(--text-faint);
-  flex-shrink: 0;
-}
-.mv-mod-art {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.mv-mod-ver {
-  color: var(--text-faint);
-  font-size: var(--font-ui-smaller);
-  flex-shrink: 0;
-}
-.mv-mod-boot {
-  color: var(--text-success);
-  border: 1px solid currentColor;
-  border-radius: var(--radius-s);
-  padding: 0 4px;
-  font-size: 10px;
-  flex-shrink: 0;
-}
-.mv-mod-meta {
-  margin-left: auto;
-  color: var(--text-faint);
-  font-size: 10px;
-  flex-shrink: 0;
-}
-.mv-mod-err {
-  color: var(--text-error);
-  font-size: 10px;
-  flex-shrink: 0;
-}
-.mv-moddeps {
-  margin-top: 8px;
-  padding-top: 6px;
-  border-top: 1px solid var(--background-modifier-border);
-}
-.mv-moddeps-h {
-  color: var(--text-muted);
-  font-size: var(--font-ui-smaller);
-  margin-bottom: 4px;
-}
-.mv-moddep {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 21px;
-  font-size: var(--font-ui-smaller);
-}
-.mv-moddep-ga {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.mv-moddep-v {
-  margin-left: auto;
-  color: var(--text-faint);
-  flex-shrink: 0;
-}
-.mv-empty,
-.mv-error {
-  color: var(--text-faint);
-  text-align: center;
-  padding: 16px 10px;
-  font-size: var(--font-ui-size);
-  white-space: pre-wrap;
-}
-.mv-error {
-  color: var(--text-error);
+  padding: 4px;
 }
 .mv-row {
+  font-size: var(--font-ui-smaller);
   gap: 6px;
 }
 .mv-art {
-  font-size: var(--font-ui-size);
+  color: var(--text-normal);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .mv-ver {
-  color: var(--text-faint);
-  font-size: var(--font-ui-smaller);
+  font-family: var(--font-mono);
+  color: var(--text-muted);
   flex-shrink: 0;
 }
 .mv-ver.is-conflict {
@@ -608,16 +1225,109 @@ onMounted(async () => {
   text-decoration: line-through;
 }
 .mv-scope {
-  color: var(--text-faint);
   font-size: 10px;
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--radius-s);
+  color: var(--text-faint);
   padding: 0 4px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 3px;
   flex-shrink: 0;
 }
 .mv-conflict {
-  color: #e5a03c;
-  font-size: var(--font-ui-smaller);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--text-error);
+  font-size: 10px;
   flex-shrink: 0;
+}
+.mv-error {
+  color: var(--text-error);
+  padding: 12px;
+  font-size: var(--font-ui-smaller);
+  white-space: pre-wrap;
+}
+.mv-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--text-faint);
+  padding: 24px 8px;
+  font-size: var(--font-ui-smaller);
+}
+.mv-empty-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-faint);
+  padding: 28px 12px;
+  text-align: center;
+  font-size: var(--font-ui-smaller);
+}
+
+/* 三点脉冲（遵守动效红线，禁止旋转 spinner） */
+.mv-dots {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+}
+.mv-dots i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  animation: mv-pulse var(--anim-loop) infinite;
+}
+.mv-dots i:nth-child(2) {
+  animation-delay: 0.16s;
+}
+.mv-dots i:nth-child(3) {
+  animation-delay: 0.32s;
+}
+@keyframes mv-pulse {
+  0%,
+  60%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mv-dots i {
+    animation: none;
+    opacity: 0.6;
+  }
+}
+
+/* 高频按钮按压反馈（scoped 组件显式声明 + 触摸端禁用） */
+.mv-tbtn:active:not(:disabled),
+.mv-flag-btn:active,
+.mv-viewtab:active,
+.mv-goal-run:active:not(:disabled),
+.mv-recent-chip:active,
+.mv-mini-btn:active,
+.mv-dep-link:active,
+.mv-leaf:active {
+  transform: scale(0.96);
+}
+@media (hover: none) {
+  .mv-tbtn:active:not(:disabled),
+  .mv-flag-btn:active,
+  .mv-viewtab:active,
+  .mv-goal-run:active:not(:disabled),
+  .mv-recent-chip:active,
+  .mv-mini-btn:active,
+  .mv-dep-link:active,
+  .mv-leaf:active {
+    transform: none;
+  }
+  .mv-mod-acts {
+    opacity: 1;
+  }
 }
 </style>

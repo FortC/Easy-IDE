@@ -16,14 +16,16 @@
           <button
             v-else
             class="emd-dd-item"
-            :class="{ 'is-danger': item.danger, 'is-cursor': cursorKey === item.key }"
+            :class="{ 'is-danger': item.danger, 'is-cursor': cursorKey === item.key && !item.disabled }"
+            :disabled="item.disabled"
             role="menuitem"
-            @mouseenter="cursorKey = item.key"
-            @click="emit('select', item.key)"
+            @mouseenter="!item.disabled && (cursorKey = item.key)"
+            @click="!item.disabled && emit('select', item.key)"
           >
             <Icon v-if="item.icon" :name="item.icon" :size="14" />
             <span class="emd-dd-label">{{ item.label }}</span>
-            <span v-if="item.hint" class="emd-dd-hint">{{ item.hint }}</span>
+            <span v-if="item.hint" class="emd-dd-hint" :title="item.hint">{{ item.hint }}</span>
+            <Icon v-if="item.hasSubmenu" name="chevron-right" :size="12" class="emd-dd-sub" />
           </button>
         </template>
         <slot />
@@ -33,7 +35,7 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 
 export interface DropItem {
@@ -41,7 +43,10 @@ export interface DropItem {
   label: string;
   icon?: string;
   hint?: string;
+  /** 含子菜单：右侧显示展开箭头 */
+  hasSubmenu?: boolean;
   danger?: boolean;
+  disabled?: boolean;
   /** 渲染为分隔线 */
   separator?: boolean;
 }
@@ -111,6 +116,15 @@ function place() {
 }
 
 watch(
+  () => [props.items, props.x, props.y] as const,
+  async () => {
+    if (!props.open) return;
+    cursorKey.value = null;
+    await nextTick();
+    place();
+  },
+);
+watch(
   () => props.open,
   async (v) => {
     if (v) {
@@ -127,6 +141,14 @@ watch(
     }
   },
 );
+onMounted(async () => {
+  if (props.open) {
+    opener = document.activeElement as HTMLElement | null;
+    await nextTick();
+    place();
+    window.addEventListener("keydown", onKey);
+  }
+});
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKey);
   opener?.focus?.();
@@ -212,14 +234,23 @@ function onKey(e: KeyboardEvent) {
   color: var(--text-error);
 }
 .emd-dd-label {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 72px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .emd-dd-hint {
+  flex: 0 1 auto;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-faint);
   font-size: var(--font-ui-smaller);
   margin-left: auto;
-  padding-left: 16px;
+  padding-left: 10px;
+}
+.emd-dd-sub {
+  color: var(--text-faint);
+  flex-shrink: 0;
 }
 </style>

@@ -68,7 +68,17 @@ pub fn run(
     let cwd = if recipe.cwd.trim().is_empty() {
         root.to_path_buf()
     } else {
-        root.join(&recipe.cwd)
+        match crate::state::safe_join(root, recipe.cwd.trim()) {
+            Ok(p) => p,
+            Err(_) => {
+                return Ok(RecipeRunResponse {
+                    ok: false,
+                    reason: format!("配方工作目录越界或非法：{}", recipe.cwd),
+                    command: recipe.command.clone(),
+                    ..Default::default()
+                });
+            }
+        }
     };
 
     let cmd_id = crate::commands::agent::spawn_streaming(

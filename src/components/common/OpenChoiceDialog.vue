@@ -5,7 +5,7 @@
         <div class="oc-header">
           <svg viewBox="0 0 48 48" width="40" height="40" class="oc-logo">
             <rect x="4" y="4" width="40" height="40" rx="10" fill="var(--interactive-accent)" />
-            <path d="M17 14h4v20h-4zM17 14h14v4H17zM17 23h11v4H17zM17 30h14v4H17z" fill="#fff" />
+            <path d="M17 14h4v20h-4zM17 14h14v4H17zM17 23h11v4H17zM17 30h14v4H17z" fill="var(--text-on-accent)" />
           </svg>
           <div class="oc-header-text">
             <div class="oc-title">EasyIDE</div>
@@ -137,6 +137,11 @@ const emit = defineEmits<{ select: [mode: "vault" | "temp" | "cancel"] }>();
 .oc-card:active {
   transform: scale(0.96);
   transition: transform var(--anim-press);
+}
+@media (hover: none) {
+  .oc-card:active {
+    transform: none;
+  }
 }
 .oc-card-icon {
   width: 44px;

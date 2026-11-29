@@ -124,7 +124,12 @@ const LANGS: Record<string, CodeLangSpec> = {
 const EXT_MAP: Record<string, keyof typeof LANGS> = {
   java: "java",
   xml: "xml",
+  pom: "xml",
+  xsd: "xml",
+  wsdl: "xml",
   json: "json",
+  jsonc: "json",
+  js: "javascript",
   mjs: "javascript",
   cjs: "javascript",
   ts: "typescript",
@@ -166,8 +171,9 @@ const EXT_MAP: Record<string, keyof typeof LANGS> = {
 
 /** 直接可编辑的纯文本扩展名（无高亮，但有行号/等宽字体） */
 const PLAIN_EXTS = new Set([
-  "txt", "log", "log4j", "md5", "csv", "diff", "patch", "bat", "cmd", "gradle", "kts",
-  "gitignore", "gitattributes", "editorconfig", "mvn", "pro", "lock",
+  "txt", "log", "log4j", "md5", "csv", "diff", "patch", "bat", "cmd", "ps1", "gradle", "kts",
+  "kt", "groovy", "rs", "go", "rb", "php", "cs", "swift", "dart", "lua", "scala", "clj",
+  "gitignore", "gitattributes", "editorconfig", "npmrc", "nvmrc", "dockerignore", "mvn", "pro", "lock",
 ]);
 
 export function extOf(path: string): string {
@@ -189,17 +195,21 @@ export function codeLangOf(path: string): CodeLangSpec | null {
   return key ? LANGS[key] : null;
 }
 
-/** 是否为可在编辑器打开的文本文件（md / 代码 / 纯文本） */
+/** 是否为可在编辑器打开的文本文件（md / 代码 / 纯文本 / 常见无后缀工程文件） */
 export function isTextEditable(path: string): boolean {
   if (isMarkdown(path)) return true;
   if (codeLangOf(path)) return true;
-  return PLAIN_EXTS.has(extOf(path));
+  const e = extOf(path);
+  if (e && PLAIN_EXTS.has(e)) return true;
+  const name = (path.replace(/\\/g, "/").split("/").pop() || "").toLowerCase();
+  if (name.startsWith(".") && !name.slice(1).includes(".")) return true;
+  return ["dockerfile", "makefile", "license", "readme", "changelog", "jenkinsfile"].includes(name);
 }
 
 /** 文件树 / 标签页图标 */
 export function iconForFile(path: string): string {
   const name = path.replace(/\\/g, "/").split("/").pop() || "";
-  if (name === "pom.xml" || name === "build.gradle" || name === "build.gradle.kts") return "package";
+  if (name === "pom.xml" || name.toLowerCase().endsWith(".pom") || name === "build.gradle" || name === "build.gradle.kts") return "package";
   if (isMarkdown(path)) return "file-text";
   if (name.toLowerCase().endsWith(".canvas")) return "layout-grid";
   if (name.toLowerCase().endsWith(".graph")) return "share-2";

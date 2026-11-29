@@ -210,19 +210,23 @@ pub async fn docs_ai_classify(
     paths: Vec<String>,
 ) -> Result<usize, String> {
     let settings = config::load_settings(&app);
-    if settings.ai_api_key.trim().is_empty() {
-        return Err("未配置 AI API Key，请到 设置 → AI 中填写".into());
+    if !settings.local_llm_enabled && settings.ai_api_key.trim().is_empty() {
+        return Err("未配置 AI API Key，请到 设置 → AI 中填写（或启用本地模型）".into());
     }
-    // 锁内取数据，锁外跑 AI
-    let (root, mut docs, allowed) = {
+    // 锁内取快照，锁外跑 AI；最终仅合并新增分类记录（避免覆盖期间的其它设置变更或跨工作区串写）
+    let (root, allowed) = {
         let guard = state.vault.lock().map_err(|e| e.to_string())?;
         let vc = guard.as_ref().ok_or("尚未打开工作区")?;
-        (vc.root.clone(), vc.docs.clone(), hub::category_vocab(&vc.docs))
+        (vc.root.clone(), hub::category_vocab(&vc.docs))
     };
-    let total = paths.len();
+    let safe_paths: Vec<String> = paths
+        .into_iter()
+        .filter(|p| crate::state::safe_join(&root, p).is_ok())
+        .collect();
+    let total = safe_paths.len();
     let mut done = 0usize;
-    let mut classified = 0usize;
-    for batch in paths.chunks(15) {
+    let mut updates: Vec<(String, String, u64)> = Vec::new();
+    for batch in safe_paths.chunks(15) {
         let prompt = build_classify_prompt(&root, batch, &allowed);
         let system = "你是文档分类助手，只输出 JSON，不输出解释。";
         let batch_settings = settings.clone();
@@ -233,7 +237,7 @@ pub async fn docs_ai_classify(
         .map_err(|e| format!("AI 线程异常：{}", e))??;
         // 解析 {"results":[{"i":n,"c":"类别"}]}
         let json = strip_fences(&resp);
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
             if let Some(results) = v.get("results").and_then(|r| r.as_array()) {
                 for r in results {
                     let i = r.get("i").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
@@ -245,7 +249,10 @@ pub async fn docs_ai_classify(
                             "其他".to_string()
                         };
                         let rel = &batch[i - 1];
-                        let mtime = std::fs::metadata(root.join(rel))
+                        let Ok(full) = crate::state::safe_join(&root, rel) else {
+                            continue;
+                        };
+                        let mtime = std::fs::metadata(&full)
                             .ok()
                             .map(|m| {
                                 m.modified()
@@ -255,8 +262,7 @@ pub async fn docs_ai_classify(
                                     .unwrap_or(0)
                             })
                             .unwrap_or(0);
-                        hub::store_ai_category(&mut docs, rel, &cat, mtime);
-                        classified += 1;
+                        updates.push((rel.clone(), cat, mtime));
                     }
                 }
             }
@@ -264,12 +270,17 @@ pub async fn docs_ai_classify(
         done += batch.len();
         let _ = app.emit("docs-classify-progress", serde_json::json!({ "done": done, "total": total }));
     }
-    // 写回状态
-    {
+    let classified = updates.len();
+    // 写回状态（仅当未切换工作区时增量合并）
+    if !updates.is_empty() {
         let mut guard = state.vault.lock().map_err(|e| e.to_string())?;
         if let Some(vc) = guard.as_mut() {
-            vc.docs = docs;
-            hub::save_state(&vc.root, &vc.docs);
+            if vc.root == root {
+                for (rel, cat, mtime) in &updates {
+                    hub::store_ai_category(&mut vc.docs, rel, cat, *mtime);
+                }
+                hub::save_state(&vc.root, &vc.docs);
+            }
         }
     }
     Ok(classified)
@@ -285,7 +296,10 @@ fn build_classify_prompt(root: &std::path::Path, batch: &[String], allowed: &[St
     sb.push_str("输出严格的 JSON，格式：{\"results\":[{\"i\":<序号>,\"c\":\"<类别>\"}]}，必须覆盖全部文档，不要输出任何其他内容。\n");
     sb.push_str("文档列表：\n");
     for (i, rel) in batch.iter().enumerate() {
-        let content = std::fs::read_to_string(root.join(rel)).unwrap_or_default();
+        let content = crate::state::safe_join(root, rel)
+            .ok()
+            .and_then(|full| std::fs::read_to_string(full).ok())
+            .unwrap_or_default();
         let title = crate::docs_hub::rules::md_title(&content)
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(rel).trim_end_matches(".md").to_string());
@@ -329,13 +343,14 @@ pub async fn docs_quick_op(
         .map(|(_, p)| p.to_string())
         .ok_or_else(|| format!("未知操作：{}", op))?;
     let settings = config::load_settings(&app);
-    if settings.ai_api_key.trim().is_empty() {
-        return Err("未配置 AI API Key，请到 设置 → AI 中填写".into());
+    if !settings.local_llm_enabled && settings.ai_api_key.trim().is_empty() {
+        return Err("未配置 AI API Key，请到 设置 → AI 中填写（或启用本地模型）".into());
     }
     let content = {
         let guard = state.vault.lock().map_err(|e| e.to_string())?;
         let vc = guard.as_ref().ok_or("尚未打开工作区")?;
-        std::fs::read_to_string(vc.root.join(&path)).map_err(|e| format!("读取失败：{}", e))?
+        let full = vc.safe_join(&path).map_err(|e| e.to_string())?;
+        std::fs::read_to_string(full).map_err(|e| format!("读取失败：{}", e))?
     };
     // 与插件一致：单文档上限 2 万字符
     let capped: String = if content.chars().count() > 20_000 {

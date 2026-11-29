@@ -32,26 +32,445 @@ pub struct ModuleTree {
     pub root: DepNode,
 }
 
-/// Maven 可执行解析（四级链，返回完整可执行路径）：
-/// ① 项目内 mvnw.cmd / mvnw.bat（项目自带真理源）→ ② settings.maven_path（文件直用须是
-/// Windows 可执行 Maven；目录视为安装根推导 bin/mvn.cmd）→ ③ toolchain 自动探测（留空也探测）
-/// → ④ 报错带检测指引。
+/// 从工作区 `.idea/workspace.xml`（`MavenImportPreferences → MavenGeneralSettings`）提取的项目级 Maven 配置。
+/// 当用户未在 EasyIDE 中单独覆盖时自动继承，确保与 IntelliJ IDEA 使用同一套 Maven / settings.xml / 本地仓库。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdeaMavenSettings {
+    pub maven_home: String,
+    pub settings_file: String,
+    pub local_repository: String,
+    pub vm_options: String,
+    pub skip_tests: Option<bool>,
+    pub offline: Option<bool>,
+}
+
+/// 从工作区 `.idea/` 自动识别出的完整项目级配置（供后端继承 + 设置页直观展示与一键导入）
+#[derive(serde::Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdeaProjectConfig {
+    pub found: bool,
+    pub idea_dir: String,
+    pub jdk_name: String,
+    pub jdk_home: String,
+    pub maven_home: String,
+    pub settings_file: String,
+    pub local_repository: String,
+    pub vm_options: String,
+    pub skip_tests: Option<bool>,
+    pub offline: Option<bool>,
+}
+
+/// 合并「项目 `.idea`（当 auto_inherit_idea=true）→ 全局设置」后的生效 Maven 配置
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EffectiveMavenConfig {
+    pub maven_home: String,
+    pub settings_file: String,
+    pub local_repository: String,
+    pub vm_options: String,
+    pub threads: String,
+    pub skip_tests: bool,
+    pub offline: bool,
+}
+
+/// 校验并展开 `.idea` 中的路径宏（`$PROJECT_DIR$` / `$USER_HOME$`）；
+/// 含未解析宏或 shell 元字符时一律丢弃，防止恶意仓库借 `.idea` 注入命令。
+pub(crate) fn sanitize_idea_path(raw: &str, project_dir: Option<&Path>) -> Option<String> {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains("$PROJECT_DIR$") {
+        let dir = project_dir?.to_string_lossy();
+        s = s.replace("$PROJECT_DIR$", dir.trim_end_matches(['/', '\\']));
+    }
+    if s.contains("$USER_HOME$") {
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok()?;
+        s = s.replace("$USER_HOME$", home.trim_end_matches(['/', '\\']));
+    }
+    // 仍残留未展开的 IDEA 变量或 shell 元字符/控制字符 → 丢弃
+    if s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '&' | '|' | ';' | '<' | '>' | '^' | '%' | '!' | '`' | '$' | '"' | '\''
+            )
+    }) {
+        return None;
+    }
+    Some(s)
+}
+
+/// 解析 `<MavenGeneralSettings>` 节点内的 Maven 主目录、settings.xml 与本地仓库路径。
+pub(crate) fn parse_maven_general_settings_node(
+    gs: roxmltree::Node<'_, '_>,
+    project_dir: Option<&Path>,
+) -> IdeaMavenSettings {
+    let mut out = IdeaMavenSettings::default();
+    let mut home_type = String::new();
+    let mut custom_home = String::new();
+    let mut legacy_home = String::new();
+
+    for opt in gs.children().filter(|n| n.has_tag_name("option")) {
+        let Some(name) = opt.attribute("name") else {
+            continue;
+        };
+        let val = opt.attribute("value").unwrap_or("").trim();
+        if val.is_empty() {
+            continue;
+        }
+        match name {
+            "mavenHomeTypeForPersistence" => home_type = val.to_ascii_uppercase(),
+            "customMavenHome" => {
+                if let Some(p) = sanitize_idea_path(val, project_dir) {
+                    custom_home = p;
+                }
+            }
+            "mavenHome" => {
+                let low = val.to_ascii_lowercase();
+                if !low.starts_with("bundled") && !low.contains("wrapper") && !low.contains("wrapped") {
+                    if let Some(p) = sanitize_idea_path(val, project_dir) {
+                        legacy_home = p;
+                    }
+                }
+            }
+            "userSettingsFile" => {
+                if let Some(p) = sanitize_idea_path(val, project_dir) {
+                    out.settings_file = p;
+                }
+            }
+            "localRepository" => {
+                if let Some(p) = sanitize_idea_path(val, project_dir) {
+                    out.local_repository = p;
+                }
+            }
+            "workOffline" => {
+                if val.eq_ignore_ascii_case("true") {
+                    out.offline = Some(true);
+                } else if val.eq_ignore_ascii_case("false") {
+                    out.offline = Some(false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 仅当未显式指定 Bundled/Wrapped 时才采用自定义 Maven 目录（避免沿用 IDEA 历史残留路径）
+    let allow_custom_home = home_type.is_empty() || home_type == "CUSTOM";
+    if allow_custom_home {
+        out.maven_home = if !custom_home.is_empty() {
+            custom_home
+        } else {
+            legacy_home
+        };
+    }
+    out
+}
+
+/// 从 `.idea/workspace.xml`（或 `misc.xml`）XML 文本中提取项目级 `MavenImportPreferences` 与 `MavenRunner`。
+pub fn parse_idea_maven_settings_xml(
+    xml: &str,
+    project_dir: Option<&Path>,
+) -> IdeaMavenSettings {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return IdeaMavenSettings::default();
+    };
+    let mut out = IdeaMavenSettings::default();
+    for comp in doc.descendants().filter(|n| n.has_tag_name("component")) {
+        match comp.attribute("name") {
+            Some("MavenImportPreferences") => {
+                if let Some(gs) = comp
+                    .descendants()
+                    .find(|n| n.has_tag_name("MavenGeneralSettings"))
+                {
+                    let parsed = parse_maven_general_settings_node(gs, project_dir);
+                    if !parsed.maven_home.is_empty() {
+                        out.maven_home = parsed.maven_home;
+                    }
+                    if !parsed.settings_file.is_empty() {
+                        out.settings_file = parsed.settings_file;
+                    }
+                    if !parsed.local_repository.is_empty() {
+                        out.local_repository = parsed.local_repository;
+                    }
+                    if parsed.offline.is_some() {
+                        out.offline = parsed.offline;
+                    }
+                }
+            }
+            Some("MavenRunner") => {
+                for opt in comp.descendants().filter(|n| n.has_tag_name("option")) {
+                    match opt.attribute("name") {
+                        Some("vmOptions") => {
+                            if let Some(v) = opt.attribute("value") {
+                                let clean = toolchain::sanitize_vm_options(v);
+                                if !clean.is_empty() {
+                                    out.vm_options = clean;
+                                }
+                            }
+                        }
+                        Some("skipTests") => {
+                            if let Some(v) = opt.attribute("value") {
+                                if v.eq_ignore_ascii_case("true") {
+                                    out.skip_tests = Some(true);
+                                } else if v.eq_ignore_ascii_case("false") {
+                                    out.skip_tests = Some(false);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 定位工作区内的 `.idea` 所在项目目录（优先工作区根，其次深度 ≤ 2 子目录）
+fn find_idea_project_dir(root: &Path) -> Option<PathBuf> {
+    if root.join(".idea").is_dir() {
+        return Some(root.to_path_buf());
+    }
+    fn walk(dir: &Path, depth: usize) -> Option<PathBuf> {
+        if depth > 2 {
+            return None;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return None;
+        };
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with('.')
+                || matches!(n.as_str(), "node_modules" | "target" | "dist" | "src" | "build")
+            {
+                continue;
+            }
+            if p.join(".idea").is_dir() {
+                return Some(p);
+            }
+            subdirs.push(p);
+        }
+        for sub in subdirs {
+            if let Some(found) = walk(&sub, depth + 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    walk(root, 1)
+}
+
+/// 探测工作区 `.idea` 中的完整项目级配置（JDK + Maven + settings.xml + 本地仓库 + VM 参数）。
+pub fn detect_idea_project_config(root: &Path) -> IdeaProjectConfig {
+    let Some(proj_dir) = find_idea_project_dir(root) else {
+        return IdeaProjectConfig::default();
+    };
+    let idea = proj_dir.join(".idea");
+    let mut mvn = IdeaMavenSettings::default();
+    for name in ["workspace.xml", "misc.xml"] {
+        if let Ok(xml) = std::fs::read_to_string(idea.join(name)) {
+            let p = parse_idea_maven_settings_xml(&xml, Some(&proj_dir));
+            if mvn.maven_home.is_empty() && !p.maven_home.is_empty() {
+                mvn.maven_home = p.maven_home;
+            }
+            if mvn.settings_file.is_empty() && !p.settings_file.is_empty() {
+                mvn.settings_file = p.settings_file;
+            }
+            if mvn.local_repository.is_empty() && !p.local_repository.is_empty() {
+                mvn.local_repository = p.local_repository;
+            }
+            if mvn.vm_options.is_empty() && !p.vm_options.is_empty() {
+                mvn.vm_options = p.vm_options;
+            }
+            if mvn.skip_tests.is_none() {
+                mvn.skip_tests = p.skip_tests;
+            }
+            if mvn.offline.is_none() {
+                mvn.offline = p.offline;
+            }
+        }
+    }
+    let jdk_name = std::fs::read_to_string(idea.join("misc.xml"))
+        .ok()
+        .and_then(|xml| toolchain::parse_idea_project_jdk_name(&xml))
+        .unwrap_or_default();
+    let jdk_home = if !jdk_name.is_empty() {
+        toolchain::resolve_idea_jdk_home(&jdk_name).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let found = !jdk_name.is_empty()
+        || !jdk_home.is_empty()
+        || !mvn.maven_home.is_empty()
+        || !mvn.settings_file.is_empty()
+        || !mvn.local_repository.is_empty()
+        || !mvn.vm_options.is_empty();
+    let idea_rel = idea
+        .strip_prefix(root)
+        .unwrap_or(&idea)
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    IdeaProjectConfig {
+        found,
+        idea_dir: idea_rel,
+        jdk_name,
+        jdk_home,
+        maven_home: mvn.maven_home,
+        settings_file: mvn.settings_file,
+        local_repository: mvn.local_repository,
+        vm_options: mvn.vm_options,
+        skip_tests: mvn.skip_tests,
+        offline: mvn.offline,
+    }
+}
+
+/// 探测工作区 `.idea` 中的项目级 Maven 配置（保留精简入口）
+pub fn detect_idea_maven_settings(root: &Path) -> IdeaMavenSettings {
+    let cfg = detect_idea_project_config(root);
+    IdeaMavenSettings {
+        maven_home: cfg.maven_home,
+        settings_file: cfg.settings_file,
+        local_repository: cfg.local_repository,
+        vm_options: cfg.vm_options,
+        skip_tests: cfg.skip_tests,
+        offline: cfg.offline,
+    }
+}
+
+fn sanitize_threads(raw: &str) -> String {
+    let t = raw.trim();
+    if !t.is_empty()
+        && t.len() <= 8
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, 'C' | 'c' | '.'))
+        && t.chars().any(|c| c.is_ascii_digit())
+    {
+        t.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// 合并「项目 `.idea`（当 auto_inherit_idea=true）→ 全局设置」得到当前工作区生效的 Maven 配置。
+pub fn resolve_effective_maven(
+    root: &Path,
+    settings: &config::AppSettings,
+) -> EffectiveMavenConfig {
+    let idea = if settings.auto_inherit_idea {
+        detect_idea_maven_settings(root)
+    } else {
+        IdeaMavenSettings::default()
+    };
+
+    let maven_home = if !idea.maven_home.is_empty() && Path::new(&idea.maven_home).exists() {
+        idea.maven_home
+    } else {
+        settings.maven_path.trim().to_string()
+    };
+
+    let settings_file = if !idea.settings_file.is_empty() && Path::new(&idea.settings_file).is_file()
+    {
+        idea.settings_file
+    } else {
+        let g = settings.maven_settings.trim();
+        if !g.is_empty() && Path::new(g).is_file() {
+            g.to_string()
+        } else {
+            String::new()
+        }
+    };
+
+    let local_repository = if !idea.local_repository.is_empty() {
+        idea.local_repository
+    } else {
+        sanitize_idea_path(&settings.maven_repo_local, Some(root)).unwrap_or_default()
+    };
+
+    EffectiveMavenConfig {
+        maven_home,
+        settings_file,
+        local_repository,
+        vm_options: idea.vm_options,
+        threads: sanitize_threads(&settings.maven_threads),
+        skip_tests: settings.maven_skip_tests || idea.skip_tests == Some(true),
+        offline: settings.maven_offline || idea.offline == Some(true),
+    }
+}
+
+/// 命令行参数切片是否已显式传入 `-s` / `--settings`
+pub(crate) fn has_settings_flag(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a == "-s" || a == "--settings" || a.starts_with("--settings="))
+}
+
+/// 命令行参数切片是否已显式传入 `maven.repo.local`
+pub(crate) fn has_repo_local_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a.contains("maven.repo.local"))
+}
+
+/// Maven 可执行解析（五级链，返回完整可执行路径）：
+/// ① 模块/项目内 mvnw.cmd / mvnw.bat（项目自带真理源）→ ② settings.maven_path（文件直用须是
+/// Windows 可执行 Maven；目录视为安装根推导 bin/mvn.cmd）→ ③ `.idea/workspace.xml` 自定义 Maven
+/// 主目录 → ④ toolchain 自动探测（留空也探测）→ ⑤ 报错带检测指引。
 /// Windows 下 Unix 脚本（mvnw / bin/mvn）绝不直接 spawn —— 那会报
 /// 「%1 不是有效的 Win32 应用程序。(os error 193)」。
 pub(crate) fn resolve_mvn(root: &Path, settings: &config::AppSettings) -> Result<String, String> {
+    resolve_mvn_for(root, root, settings)
+}
+
+/// 支持「子模块 wrapper → 工作区根 wrapper → 全局 settings → .idea 自定义 Maven → 自动探测」的解析入口。
+pub(crate) fn resolve_mvn_for(
+    module: &Path,
+    root: &Path,
+    settings: &config::AppSettings,
+) -> Result<String, String> {
     let windows = cfg!(target_os = "windows");
     let mut hints: Vec<String> = Vec::new();
 
-    // ① 项目内 wrapper（Windows 只认 mvnw.cmd / mvnw.bat；仅有 mvnw 时跳过并提示）
-    let (wrapper, hint) = resolve_wrapper(root, windows);
-    if let Some(h) = hint {
-        hints.push(h);
-    }
-    if let Some(w) = wrapper {
-        return Ok(w.to_string_lossy().to_string());
+    // ① 模块与项目根 wrapper（Windows 只认 mvnw.cmd / mvnw.bat；仅有 mvnw 时跳过并提示）
+    let wrapper_dirs: Vec<&Path> = if module == root {
+        vec![root]
+    } else {
+        vec![module, root]
+    };
+    for dir in wrapper_dirs {
+        let (wrapper, hint) = resolve_wrapper(dir, windows);
+        if let Some(h) = hint {
+            if !hints.contains(&h) {
+                hints.push(h);
+            }
+        }
+        if let Some(w) = wrapper {
+            return Ok(w.to_string_lossy().to_string());
+        }
     }
 
-    // ② 设置页指定路径
+    // ② 项目 `.idea/workspace.xml` 自定义 Maven 主目录（auto_inherit_idea 开启时项目级优先）
+    if settings.auto_inherit_idea {
+        let idea_mvn = detect_idea_maven_settings(root);
+        if !idea_mvn.maven_home.is_empty() {
+            let p = PathBuf::from(&idea_mvn.maven_home);
+            if p.is_file() && validate_mvn_file(&p, windows).is_ok() {
+                return Ok(p.to_string_lossy().to_string());
+            }
+            if p.is_dir() {
+                if let Some(full) = mvn_from_install_dir(&p, windows) {
+                    return Ok(full.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+
+    // ③ 设置页全局指定路径
     let prefer = settings.maven_path.trim();
     if !prefer.is_empty() {
         let p = PathBuf::from(prefer);
@@ -79,7 +498,7 @@ pub(crate) fn resolve_mvn(root: &Path, settings: &config::AppSettings) -> Result
         }
     }
 
-    // ③ 自动探测（settings 留空也必须探测；结果再过一次格式校验兜底）
+    // ④ 自动探测（settings 留空也必须探测；结果再过一次格式校验兜底）
     let info = toolchain::detect("maven", "");
     if info.found && !info.path.is_empty() {
         if validate_mvn_file(Path::new(&info.path), windows).is_ok() {
@@ -88,9 +507,9 @@ pub(crate) fn resolve_mvn(root: &Path, settings: &config::AppSettings) -> Result
         hints.push(format!("自动探测到的「{}」不是可执行的 Windows Maven，已跳过", info.path));
     }
 
-    // ④ 全部落空：报错带检测指引（附过程提示）
+    // ⑤ 全部落空：报错带检测指引（附过程提示）
     let mut msg = String::from(
-        "未找到 Maven。已检测：PATH、MAVEN_HOME、M2_HOME、常见安装目录。请三选一：①安装 Maven 并加入 PATH ②到 设置 → 工具链 填写 Maven 路径 ③在项目根放置 mvnw.cmd",
+        "未找到 Maven。已检测：PATH、MAVEN_HOME、M2_HOME、.idea 配置、常见安装目录。请三选一：①安装 Maven 并加入 PATH ②到 设置 → 工具链 填写 Maven 路径 ③在项目根放置 mvnw.cmd",
     );
     for h in hints {
         msg.push_str(&format!("\n- {}", h));
@@ -208,17 +627,28 @@ pub fn dependency_tree(
     module: Option<&str>,
 ) -> Result<Vec<ModuleTree>, String> {
     let settings = config::load_settings(app);
-    let mvn = resolve_mvn(root, &settings)?;
     let workdir = module_dir(root, module)?;
+    let mvn = resolve_mvn_for(&workdir, root, &settings)?;
+    let eff = resolve_effective_maven(root, &settings);
     let mut cmd = mvn_command(&mvn)?;
-    cmd.args(["-B", "dependency:tree"]).current_dir(&workdir);
-    for (k, v) in toolchain::build_env(&settings) {
+    cmd.arg("-B");
+    if !eff.settings_file.is_empty() && Path::new(&eff.settings_file).is_file() {
+        cmd.args(["-s", &eff.settings_file]);
+    }
+    if !eff.local_repository.is_empty() {
+        cmd.arg(format!("-Dmaven.repo.local={}", eff.local_repository));
+    }
+    if eff.offline {
+        cmd.arg("-o");
+    }
+    cmd.arg("dependency:tree").current_dir(&workdir);
+    for (k, v) in toolchain::build_env_for_workspace(&settings, Some(root)) {
         cmd.env(k, v);
     }
     let out = cmd
         .output()
         .map_err(|e| format!("Maven 启动失败：{}", e))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stdout = toolchain::decode_console_bytes(&out.stdout);
     if !out.status.success() {
         // 显式判定：成功仅认退出码 0；非 0 时若拿到完整依赖树输出则降级放行并告警
         if has_dependency_tree_output(&stdout) {
@@ -378,6 +808,15 @@ pub fn apply_exclusion(
             .ok_or("pom.xml 依赖块结构异常")?;
     let block = &pom[dep_start..dep_end];
 
+    let valid_coord = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    if !valid_coord(excl_group) || !valid_coord(excl_artifact) {
+        return Err("非法的 Maven 坐标字符".into());
+    }
+
     // 查重：排除项已存在
     if block.contains(&format!("<groupId>{}</groupId>", excl_group))
         && block.contains(&format!("<artifactId>{}</artifactId>", excl_artifact))
@@ -534,8 +973,10 @@ mod tests {
         // ② settings 指向文件直接用
         let custom = root.join("custom-mvn.exe");
         std::fs::write(&custom, b"x").unwrap();
-        let mut settings = config::AppSettings::default();
-        settings.maven_path = custom.to_string_lossy().to_string();
+        let mut settings = config::AppSettings {
+            maven_path: custom.to_string_lossy().to_string(),
+            ..Default::default()
+        };
         assert_eq!(resolve_mvn(&root, &settings).unwrap(), custom.to_string_lossy().to_string());
 
         // ② settings 指向安装根 → bin/mvn.cmd
@@ -613,11 +1054,11 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn mvn_command_launch_mode() {
-        // .cmd → cmd /C
+        // .cmd → cmd /C call（防带空格/括号路径被 cmd /C 误剥引号）
         let cmd = mvn_command(r"C:\maven\bin\mvn.cmd").unwrap();
         assert_eq!(cmd.get_program(), "cmd");
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
-        assert_eq!(args, vec!["/C", r"C:\maven\bin\mvn.cmd"]);
+        assert_eq!(args, vec!["/C", "call", r"C:\maven\bin\mvn.cmd"]);
         // .exe 直接 spawn
         let direct = mvn_command(r"C:\maven\bin\mvn.exe").unwrap();
         assert_eq!(direct.get_program(), r"C:\maven\bin\mvn.exe");
@@ -626,5 +1067,95 @@ mod tests {
         assert!(err.contains("不是可执行的 Windows Maven"), "err = {}", err);
         let err = mvn_command(r"C:\maven\bin\mvn").unwrap_err();
         assert!(err.contains("Unix 脚本"), "err = {}", err);
+    }
+
+    #[test]
+    fn parse_idea_maven_settings_extracts_home_settings_and_repo() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="MavenImportPreferences">
+    <option name="generalSettings">
+      <MavenGeneralSettings>
+        <option name="customMavenHome" value="D:\Apps\env\maven" />
+        <option name="localRepository" value="D:\repository" />
+        <option name="mavenHomeTypeForPersistence" value="CUSTOM" />
+        <option name="userSettingsFile" value="$PROJECT_DIR$/conf/settings.xml" />
+      </MavenGeneralSettings>
+    </option>
+  </component>
+</project>"#;
+        let proj = Path::new(r"D:\projects\demo");
+        let got = parse_idea_maven_settings_xml(xml, Some(proj));
+        assert_eq!(got.maven_home, r"D:\Apps\env\maven");
+        assert_eq!(got.local_repository, r"D:\repository");
+        assert_eq!(got.settings_file, r"D:\projects\demo/conf/settings.xml");
+    }
+
+    #[test]
+    fn parse_idea_maven_settings_respects_bundled_and_blocks_shell_injection() {
+        let xml = r#"<project version="4">
+  <component name="MavenImportPreferences">
+    <option name="generalSettings">
+      <MavenGeneralSettings>
+        <option name="customMavenHome" value="D:\stale\maven" />
+        <option name="mavenHomeTypeForPersistence" value="BUNDLED" />
+        <option name="localRepository" value="D:\repo &amp; del /f /q x" />
+        <option name="userSettingsFile" value="D:\safe\settings.xml" />
+      </MavenGeneralSettings>
+    </option>
+  </component>
+</project>"#;
+        let got = parse_idea_maven_settings_xml(xml, None);
+        assert_eq!(got.maven_home, "");
+        assert_eq!(got.local_repository, "");
+        assert_eq!(got.settings_file, r"D:\safe\settings.xml");
+    }
+
+    #[test]
+    fn resolve_mvn_falls_back_to_idea_custom_home() {
+        let root = std::env::temp_dir().join(format!("easyide-idea-mvn-{}", uuid::Uuid::new_v4()));
+        let idea_mvn = root.join("custom-maven");
+        std::fs::create_dir_all(idea_mvn.join("bin")).unwrap();
+        let bin_mvn = idea_mvn
+            .join("bin")
+            .join(if cfg!(target_os = "windows") { "mvn.cmd" } else { "mvn" });
+        std::fs::write(&bin_mvn, b"@echo off").unwrap();
+        std::fs::create_dir_all(root.join(".idea")).unwrap();
+        let xml = format!(
+            r#"<project version="4">
+  <component name="MavenImportPreferences">
+    <option name="generalSettings">
+      <MavenGeneralSettings>
+        <option name="customMavenHome" value="{}" />
+        <option name="mavenHomeTypeForPersistence" value="CUSTOM" />
+      </MavenGeneralSettings>
+    </option>
+  </component>
+</project>"#,
+            idea_mvn.display()
+        );
+        std::fs::write(root.join(".idea").join("workspace.xml"), xml).unwrap();
+        let resolved = resolve_mvn(&root, &config::AppSettings::default()).unwrap();
+        assert_eq!(resolved, bin_mvn.to_string_lossy().to_string());
+
+        // 关闭 auto_inherit_idea 时忽略 .idea，优先采用全局设置路径
+        let global_mvn = root.join("global-mvn.exe");
+        std::fs::write(&global_mvn, b"x").unwrap();
+        let no_inherit = config::AppSettings {
+            auto_inherit_idea: false,
+            maven_path: global_mvn.to_string_lossy().to_string(),
+            maven_repo_local: r"C:\global-repo".into(),
+            maven_threads: "2C".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_mvn(&root, &no_inherit).unwrap(),
+            global_mvn.to_string_lossy().to_string()
+        );
+        let eff = resolve_effective_maven(&root, &no_inherit);
+        assert_eq!(eff.local_repository, r"C:\global-repo");
+        assert_eq!(eff.threads, "2C");
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

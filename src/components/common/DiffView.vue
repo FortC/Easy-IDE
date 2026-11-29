@@ -57,7 +57,7 @@ function cls(l: string): string {
   color: var(--text-muted);
 }
 .dv-line.is-add .dv-text {
-  color: #4ec970;
+  color: var(--text-success);
   background: rgba(78, 201, 112, 0.08);
 }
 .dv-line.is-del .dv-text {

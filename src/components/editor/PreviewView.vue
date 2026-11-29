@@ -1,9 +1,9 @@
 <template>
-  <div ref="previewEl" class="md-preview markdown-rendered" @click="onClick" />
+  <div ref="previewEl" class="md-preview markdown-rendered" @click="onClick" @scroll="onPreviewScroll" />
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { onMounted, onUnmounted, ref, watch } from "vue";
 import { api } from "../../ipc/tauri";
 import { useEditorStore } from "../../stores/editor";
 import { useNotesIndexStore } from "../../stores/notesIndex";
@@ -14,9 +14,10 @@ import {
   extractBlock,
   extractSection,
   slugify,
+  stripFrontmatter,
 } from "../../lib/markdown/renderer";
 import { isImageName, resolveAssetPath, resolveTarget } from "../../lib/markdown/links";
-import { t } from "../../i18n";
+import { t, tf } from "../../i18n";
 
 const editor = useEditorStore();
 const indexStore = useNotesIndexStore();
@@ -43,53 +44,115 @@ async function renderMd(content: string, sourcePath?: string): Promise<string> {
   });
 }
 
-const html = ref("");
+let renderSeq = 0;
+let renderTimer: ReturnType<typeof setTimeout> | null = null;
+let lastRenderedPath = "";
+
+async function doRender(path: string, content: string) {
+  if (!previewEl.value) return;
+  const seq = ++renderSeq;
+  if (!path) {
+    previewEl.value.innerHTML = "";
+    return;
+  }
+  const rendered = await renderMd(content, path);
+  if (seq !== renderSeq || !previewEl.value) return;
+  previewEl.value.innerHTML = rendered;
+  await fillEmbeds(previewEl.value, 0, seq);
+  if (seq !== renderSeq) return;
+  handlePendingJump();
+}
 
 watch(
   () => [editor.activePath, editor.content] as const,
-  async ([path, content]) => {
-    if (!previewEl.value) return;
-    if (!path) {
-      html.value = "";
+  ([path, content]) => {
+    if (renderTimer) {
+      clearTimeout(renderTimer);
+      renderTimer = null;
+    }
+    // 切换文件立即渲染（0ms）；同文件打字 120ms 去抖，避免每次按键重绘全篇 DOM
+    if (path !== lastRenderedPath) {
+      lastRenderedPath = path;
+      void doRender(path, content);
       return;
     }
-    html.value = await renderMd(content, path);
-    previewEl.value.innerHTML = html.value;
-    await fillEmbeds(previewEl.value, 0);
-    handlePendingJump();
+    renderTimer = setTimeout(() => {
+      renderTimer = null;
+      void doRender(path, content);
+    }, 120);
   },
   { immediate: true },
 );
 
-onMounted(async () => {
+// ---- 分屏双向同步滚动（防互锁，只读 scrollRatio，零重排抖动） ----
+let syncLockUntil = 0;
+let scrollRaf = 0;
+
+function onPreviewScroll() {
+  if (editor.mode !== "split" || !previewEl.value) return;
+  if (performance.now() < syncLockUntil) return;
+  if (scrollRaf) return;
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0;
+    const el = previewEl.value;
+    if (!el) return;
+    const max = el.scrollHeight - el.clientHeight;
+    if (max <= 0) return;
+    window.dispatchEvent(new CustomEvent("emd-preview-scroll", { detail: el.scrollTop / max }));
+  });
+}
+
+function onEditorScroll(ev: Event) {
+  if (editor.mode !== "split" || !previewEl.value) return;
+  const ratio = (ev as CustomEvent<number>).detail;
+  if (typeof ratio !== "number" || Number.isNaN(ratio)) return;
+  const el = previewEl.value;
+  const max = el.scrollHeight - el.clientHeight;
+  if (max <= 0) return;
+  syncLockUntil = performance.now() + 120;
+  el.scrollTop = ratio * max;
+}
+
+function onScrollHeading(ev: Event) {
+  const heading = (ev as CustomEvent<string>).detail;
+  if (typeof heading === "string" && heading) scrollAnchor(heading);
+}
+
+onMounted(() => {
+  window.addEventListener("emd-editor-scroll", onEditorScroll);
+  window.addEventListener("emd-scroll-heading", onScrollHeading);
   if (previewEl.value && editor.activePath) {
-    html.value = await renderMd(editor.content, editor.activePath);
-    previewEl.value.innerHTML = html.value;
-    await fillEmbeds(previewEl.value, 0);
-    handlePendingJump();
+    lastRenderedPath = editor.activePath;
+    void doRender(editor.activePath, editor.content);
   }
 });
 
 // ---- 嵌入内容异步填充（![[ ]]） ----
-async function fillEmbeds(root: HTMLElement, depth: number) {
-  if (depth > 3) return;
+function escAttr(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+async function fillEmbeds(root: HTMLElement, depth: number, seq: number) {
+  if (depth > 3 || seq !== renderSeq) return;
   const nodes = Array.from(root.querySelectorAll<HTMLElement>(".emd-embed"));
   for (const node of nodes) {
+    if (seq !== renderSeq) return;
     const target = node.dataset.embedTarget || "";
     const sub = node.dataset.embedSub || "";
     if (!target && !sub) continue;
     try {
       if (isImageName(target)) {
         const rel = resolveAssetPath(target, settings.data.attachments_dir, editor.activePath);
-        node.innerHTML = `<img src="${emdAssetUrl(rel)}" alt="${target}" />`;
+        node.innerHTML = `<img src="${escAttr(emdAssetUrl(rel))}" alt="${escAttr(target)}" />`;
         continue;
       }
       const resolved = resolveTarget(target, indexStore.notes).path;
       if (!resolved) {
-        node.innerHTML = `<div class="emd-embed-missing">${t("pv.notFound")}${target || sub}</div>`;
+        node.innerHTML = `<div class="emd-embed-missing">${escAttr(tf("pv.notFound", { name: target || sub }))}</div>`;
         continue;
       }
       const raw = await api.readTextFile(resolved);
+      if (seq !== renderSeq) return;
       const noteIndex = indexStore.byPath[resolved];
       let body = raw;
       if (sub.startsWith("^")) {
@@ -98,18 +161,81 @@ async function fillEmbeds(root: HTMLElement, depth: number) {
         body = extractSection(raw, sub);
       }
       const inner = await renderMd(body, resolved);
+      if (seq !== renderSeq) return;
       const title = noteIndex?.title || target;
-      node.innerHTML = `<div class="emd-embed-head"><a class="internal-link" data-target="${target}" data-subpath="" href="javascript:void(0)">${title}</a></div><div class="emd-embed-body">${inner}</div>`;
-      await fillEmbeds(node, depth + 1);
+      node.innerHTML = `<div class="emd-embed-head"><a class="internal-link" data-target="${escAttr(target)}" data-subpath="" href="javascript:void(0)">${escAttr(title)}</a></div><div class="emd-embed-body">${inner}</div>`;
+      await fillEmbeds(node, depth + 1, seq);
     } catch {
-      node.innerHTML = `<div class="emd-embed-missing">${t("pv.readFail")}</div>`;
+      node.innerHTML = `<div class="emd-embed-missing">${escAttr(t("pv.readFail"))}</div>`;
     }
   }
 }
 
-// ---- 点击：内链跳转 / 未解析创建 / 标签 / 外链 ----
+/** 预览区直接勾选/取消勾选第 targetIdx 个任务项并写回源文（跳过围栏代码块） */
+function toggleTaskInSource(targetIdx: number, checked: boolean) {
+  const full = editor.content;
+  const { bodyStartLine } = stripFrontmatter(full);
+  const lines = full.split("\n");
+  let idx = 0;
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  const taskRe = /^(\s*(?:[-*+]|\d+\.)\s+\[)([ xX])(\]\s)/;
+  for (let i = bodyStartLine; i < lines.length; i++) {
+    const trimmed = lines[i].replace(/^[ \t>]+/, "");
+    const f = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    if (f) {
+      if (!inFence) {
+        inFence = true;
+        fenceChar = f[1][0];
+        fenceLen = f[1].length;
+        continue;
+      }
+      if (f[1][0] === fenceChar && f[1].length >= fenceLen && f[2].trim() === "") {
+        inFence = false;
+        continue;
+      }
+    }
+    if (inFence) continue;
+    const m = taskRe.exec(lines[i]);
+    if (!m) continue;
+    if (idx === targetIdx) {
+      lines[i] = lines[i].replace(taskRe, `$1${checked ? "x" : " "}$3`);
+      editor.setContent(lines.join("\n"));
+      return;
+    }
+    idx++;
+  }
+}
+
+// ---- 点击：任务勾选 / 代码块复制 / 内链跳转 / 未解析创建 / 标签 / 外链 ----
 function onClick(ev: MouseEvent) {
-  const a = (ev.target as HTMLElement).closest("a");
+  const targetEl = ev.target as HTMLElement;
+  // 1) 任务列表复选框交互写回源文
+  if (targetEl instanceof HTMLInputElement && targetEl.classList.contains("md-task")) {
+    const rawIdx = targetEl.dataset.taskIdx;
+    if (rawIdx !== undefined) {
+      toggleTaskInSource(Number(rawIdx), targetEl.checked);
+    }
+    return;
+  }
+  // 2) 代码块一键复制
+  const codeBtn = targetEl.closest<HTMLButtonElement>("[data-code-action]");
+  if (codeBtn) {
+    const block = codeBtn.closest(".md-code-block");
+    const code = block?.querySelector("pre code")?.textContent ?? "";
+    if (codeBtn.dataset.codeAction === "copy" && code) {
+      void navigator.clipboard.writeText(code).then(() => {
+        const old = codeBtn.textContent;
+        codeBtn.textContent = "已复制";
+        setTimeout(() => {
+          codeBtn.textContent = old || "复制";
+        }, 1200);
+      });
+    }
+    return;
+  }
+  const a = targetEl.closest("a");
   if (!a) return;
   if (a.classList.contains("internal-link")) {
     const target = a.dataset.target || "";
@@ -138,7 +264,7 @@ async function goInternal(target: string, sub: string) {
   const res = resolveTarget(target, indexStore.notes);
   if (!res.path) {
     // 未解析 → 询问创建
-    if (confirm(`${t("pv.createConfirm").replace("{name}", target)}`)) {
+    if (await ui.confirm(`${t("pv.createConfirm").replace("{name}", target)}`, { title: "新建笔记" })) {
       const { useVaultStore } = await import("../../stores/vault");
       const vault = useVaultStore();
       await vault.newNote(null, target);
@@ -187,7 +313,13 @@ function handlePendingJump() {
     );
 }
 
-onUnmounted(() => {});
+onUnmounted(() => {
+  renderSeq++;
+  if (renderTimer) clearTimeout(renderTimer);
+  if (scrollRaf) cancelAnimationFrame(scrollRaf);
+  window.removeEventListener("emd-editor-scroll", onEditorScroll);
+  window.removeEventListener("emd-scroll-heading", onScrollHeading);
+});
 </script>
 
 <style>
@@ -306,6 +438,81 @@ onUnmounted(() => {});
 .markdown-rendered input.md-task {
   margin-right: 6px;
   accent-color: var(--interactive-accent);
+  cursor: pointer;
+}
+.markdown-rendered li.md-task-li {
+  list-style: none;
+  margin-left: -1.35em;
+}
+
+/* ---------- 代码块顶部语言栏与一键复制 ---------- */
+.markdown-rendered .md-code-block {
+  margin: 0.9em 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-secondary);
+  overflow: hidden;
+}
+.markdown-rendered .md-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  font-family: var(--font-ui);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-faint);
+}
+.markdown-rendered .md-code-ops {
+  display: flex;
+  gap: 6px;
+}
+.markdown-rendered .md-code-act {
+  padding: 1px 7px;
+  border-radius: var(--radius-s);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  transition: background var(--anim-hover), color var(--anim-hover);
+}
+.markdown-rendered .md-code-act:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+.markdown-rendered .md-code-ins {
+  display: none;
+}
+.markdown-rendered .md-code-block pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+}
+
+/* ---------- Obsidian 风格 Callout 提示块 ---------- */
+.markdown-rendered .md-callout {
+  margin: 0.9em 0;
+  padding: 10px 14px;
+  border-radius: var(--radius-m);
+  border: 1px solid var(--background-modifier-border);
+  border-left: 3px solid var(--interactive-accent);
+  background: var(--background-secondary);
+}
+.markdown-rendered .md-callout.is-tip {
+  border-left-color: var(--text-success);
+}
+.markdown-rendered .md-callout.is-warn {
+  border-left-color: var(--text-warning);
+}
+.markdown-rendered .md-callout.is-important {
+  border-left-color: var(--text-accent);
+}
+.markdown-rendered .md-callout-title {
+  font-weight: 600;
+  font-size: 0.92em;
+  color: var(--text-normal);
+  margin-bottom: 4px;
+}
+.markdown-rendered .md-callout-body > :last-child {
+  margin-bottom: 0;
 }
 
 /* ---------- 嵌入块 ---------- */

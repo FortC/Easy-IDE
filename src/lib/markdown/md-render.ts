@@ -3,7 +3,7 @@
 // 首屏主包不含 markdown-it —— 文本工具函数在 renderer.ts（纯字符串，无依赖）。
 import MarkdownIt from "markdown-it";
 import type { RenderOpts } from "./renderer";
-import { slugify, stripFrontmatter } from "./renderer";
+import { isNoiseTag, slugify, stripFrontmatter } from "./renderer";
 import { t } from "../../i18n";
 
 const md: MarkdownIt = new MarkdownIt({ html: false, linkify: true, breaks: false });
@@ -63,12 +63,13 @@ md.inline.ruler.before("emphasis", "emd_tag", (state, silent) => {
   const src = state.src;
   const pos = state.pos;
   if (src[pos] !== "#") return false;
-  // 前面必须是行首或空白
-  if (pos > 0 && !/[\s(\u3000]/.test(src[pos - 1])) return false;
+  // 前面必须是行首、空白、中文标点或左括号（避免匹配 color:#fff、href="#a"、url/#b）
+  if (pos > 0 && !/[\s\u3000，。；、（）【】《》「」『』(\[{-]/.test(src[pos - 1])) return false;
   const m = /^#([\p{L}\p{N}_][\p{L}\p{N}_/-]*)/u.exec(src.slice(pos));
   if (!m) return false;
   const tag = m[1].replace(/\/+$/, "");
-  if (!tag || /^\d+$/.test(tag)) return false;
+  const nextChar = src[pos + m[0].length] ?? "";
+  if (isNoiseTag(tag, nextChar)) return false;
   if (!silent) {
     const token = state.push("emd_tag", "", 0);
     token.content = tag;
@@ -118,6 +119,23 @@ md.renderer.rules.heading_open = (tokens, idx) => {
   return `<${tok.tag} id="emd-h-${slug}" data-heading="${escAttr(inline ? inline.content : "")}">`;
 };
 
+// ---------- 围栏代码块：语言角标 + 复制按钮（预览与 AI 回答共用） ----------
+md.renderer.rules.fence = (tokens, idx) => {
+  const tok = tokens[idx];
+  const info = (tok.info || "").trim().split(/\s+/)[0] || "";
+  const code = escHtml(tok.content);
+  const langSpan = info ? `<span class="md-code-lang">${escHtml(info)}</span>` : `<span class="md-code-lang">code</span>`;
+  return (
+    `<div class="md-code-block">` +
+    `<div class="md-code-bar">${langSpan}` +
+    `<div class="md-code-ops">` +
+    `<button type="button" class="md-code-act" data-code-action="copy">复制</button>` +
+    `<button type="button" class="md-code-act md-code-ins" data-code-action="insert">插入</button>` +
+    `</div></div>` +
+    `<pre><code${info ? ` class="language-${escAttr(info)}"` : ""}>${code}</code></pre></div>`
+  );
+};
+
 // ---------- 默认规则绑定（渲染时机注入 resolve 上下文） ----------
 let CURRENT: RenderOpts | null = null;
 
@@ -144,7 +162,40 @@ export function emdAssetUrl(relPath: string): string {
   return `emdasset://vault/${encodeURIComponent(relPath)}`;
 }
 
-/** 渲染入口（同步渲染，嵌入内容由 PreviewView 异步填充） */
+const CALLOUT_TITLES: Record<string, string> = {
+  note: "说明",
+  info: "信息",
+  tip: "技巧",
+  hint: "提示",
+  important: "重要",
+  warning: "注意",
+  caution: "警告",
+  danger: "危险",
+  example: "示例",
+  quote: "引用",
+  todo: "待办",
+};
+
+/** 转换 Obsidian / GitHub 风格 Callout：`> [!NOTE] 标题` */
+function upgradeCallouts(html: string): string {
+  return html.replace(
+    /<blockquote>\s*<p>\[!([A-Za-z]+)\]([ \t]*[^\n<]*)?(?:\n|<br\s*\/?>)?([\s\S]*?)<\/blockquote>/g,
+    (_all, rawType: string, rawTitle: string | undefined, rest: string) => {
+      const kind = rawType.toLowerCase();
+      const tone =
+        kind === "warning" || kind === "caution" || kind === "danger"
+          ? "warn"
+          : kind === "tip" || kind === "hint" || kind === "example"
+            ? "tip"
+            : kind === "important"
+              ? "important"
+              : "note";
+      const title = (rawTitle || "").trim() || CALLOUT_TITLES[kind] || rawType.toUpperCase();
+      const body = rest.startsWith("</p>") ? rest.slice(4) : `<p>${rest}`;
+      return `<div class="md-callout is-${tone}"><div class="md-callout-title">${escHtml(title)}</div><div class="md-callout-body">${body}</div></div>`;
+    },
+  );
+}
 
 /** 渲染入口（同步渲染，嵌入内容由 PreviewView 异步填充） */
 export function renderMarkdown(content: string, opts: RenderOpts): string {
@@ -152,12 +203,17 @@ export function renderMarkdown(content: string, opts: RenderOpts): string {
   try {
     const body = stripFrontmatter(content).body;
     let html = md.render(body);
-    // 任务列表复选框
+    // 任务列表复选框（带顺序索引 data-task-idx，供 PreviewView 交互式勾选写回源文）
+    let taskIdx = 0;
     html = html.replace(
-      /<li>(\s*)\[([ xX])\]\s/g,
-      (_all, sp, mark) =>
-        `<li><input type="checkbox" class="md-task" disabled ${mark.trim() ? "checked" : ""}>${sp ? "" : " "}`,
+      /<li>(\s*(?:<p>)?)\[([ xX])\]\s/g,
+      (_all, prefix, mark) => {
+        const idx = taskIdx++;
+        const checked = mark.trim() ? " checked" : "";
+        return `<li class="md-task-li">${prefix}<input type="checkbox" class="md-task" data-task-idx="${idx}"${checked}> `;
+      },
     );
+    html = upgradeCallouts(html);
     return html;
   } finally {
     CURRENT = null;

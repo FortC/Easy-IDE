@@ -37,45 +37,39 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from "vue";
+import { nextTick, onMounted, ref, watch } from "vue";
 import BaseModal from "./BaseModal.vue";
 import { useUiStore } from "../../stores/ui";
 import { useVaultStore } from "../../stores/vault";
-import { useSettingsStore } from "../../stores/settings";
 import { api } from "../../ipc/tauri";
+import { applyTemplateVars, listTemplates, type TemplateFile } from "../../lib/template";
 import { t } from "../../i18n";
 
 const ui = useUiStore();
 const vault = useVaultStore();
-const settings = useSettingsStore();
 
 const name = ref("");
 const template = ref("");
-const templates = ref<{ name: string; path: string }[]>([]);
+const templates = ref<TemplateFile[]>([]);
 const nameRef = ref<HTMLInputElement>();
 
-onMounted(async () => {
-  nextTick(() => nameRef.value?.focus());
-  // 扫描模板文件夹
-  const dir = (settings.data.templates_dir || "templates").replace(/^\/+|\/+$/g, "");
-  try {
-    const entries = await api.listDir(dir);
-    templates.value = entries
-      .filter((e) => !e.is_dir && e.kind === "md")
-      .map((e) => ({ name: e.name.replace(/\.md$/i, ""), path: e.path }));
-  } catch {
-    templates.value = [];
-  }
+async function prepareDialog() {
+  name.value = "";
+  template.value = "";
+  void nextTick(() => nameRef.value?.focus());
+  templates.value = await listTemplates();
+}
+
+onMounted(() => {
+  if (ui.newNoteOpen) void prepareDialog();
 });
 
-function applyTemplateVars(text: string, title: string): string {
-  const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return text
-    .replace(/\{\{title\}\}/gi, title)
-    .replace(/\{\{date\}\}/gi, `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`)
-    .replace(/\{\{time\}\}/gi, `${pad(now.getHours())}:${pad(now.getMinutes())}`);
-}
+watch(
+  () => ui.newNoteOpen,
+  (open) => {
+    if (open) void prepareDialog();
+  },
+);
 
 async function confirm() {
   const title = name.value.trim() || t("nn.untitled");

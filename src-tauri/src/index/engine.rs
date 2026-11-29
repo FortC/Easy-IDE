@@ -8,10 +8,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// 缓存结构版本号：模型变更时 +1，旧缓存自动失效重建
-pub const CACHE_VERSION: u32 = 1;
+/// 缓存结构版本号：模型/解析规则变更时 +1，旧缓存自动失效重建（v3：排除日志/临时/javadoc 等生成目录中的噪音 md）
+pub const CACHE_VERSION: u32 = 3;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct IndexEngine {
     /// key: vault 内相对路径（'/' 分隔）
     pub notes: BTreeMap<String, NoteIndex>,
@@ -23,10 +23,15 @@ struct CacheFile {
     notes: Vec<NoteIndex>,
 }
 
-/// 跳过隐藏目录 / node_modules
+/// 跳过隐藏目录与编译产物/依赖/日志/生成文档目录（与代码索引/文档中心保持一致，避免大仓库噪音 md 拖慢笔记栏）
 fn is_skipped_entry(name: &std::ffi::OsStr) -> bool {
     let s = name.to_string_lossy();
-    s.starts_with('.') || s == "node_modules" || s == "$RECYCLE.BIN" || s == "System Volume Information"
+    s.starts_with('.')
+        || crate::code_index::engine::is_excluded_dir(&s)
+        || matches!(
+            s.as_ref(),
+            "logs" | "tmp" | "temp" | "coverage" | "javadoc" | "apidocs" | "__MACOSX" | "Pods" | "DerivedData"
+        )
 }
 
 fn rel_path(root: &Path, full: &Path) -> String {
@@ -131,10 +136,7 @@ impl IndexEngine {
             notes: self.notes.values().cloned().collect(),
         };
         if let Ok(json) = serde_json::to_vec(&file) {
-            let tmp = cache_path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &json).is_ok() {
-                let _ = std::fs::rename(&tmp, cache_path);
-            }
+            crate::config::atomic_write(cache_path, &json);
         }
     }
 
@@ -271,10 +273,9 @@ pub fn mtime_of(meta: &std::fs::Metadata) -> Result<u64> {
     Ok(meta.modified().context("无修改时间")?.duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-/// 读取并解析单个 md 文件
+/// 读取并解析单个 md 文件（先查大小再读内容，避免超大 md 占满内存）
 fn parse_file(root: &Path, rel: &str) -> Option<NoteIndex> {
     let full = root.join(rel);
-    let bytes = std::fs::read(&full).ok()?;
     let meta = std::fs::metadata(&full).ok()?;
     let size = meta.len();
     let title = file_stem_of(rel);
@@ -291,6 +292,7 @@ fn parse_file(root: &Path, rel: &str) -> Option<NoteIndex> {
             size,
         });
     }
+    let bytes = std::fs::read(&full).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     let parsed = parser::parse_note(&text);
     let mut tags = parsed.yaml_tags.clone();

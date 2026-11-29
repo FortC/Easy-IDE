@@ -15,22 +15,21 @@
 
 <script setup lang="ts">
 import { defineAsyncComponent, onMounted, onUnmounted, ref } from "vue";
-import VaultPicker from "./views/VaultPicker.vue";
+import { invoke } from "@tauri-apps/api/core";
 import Workspace from "./views/Workspace.vue";
 import { t } from "./i18n";
 import { api } from "./ipc/tauri";
 import { useSettingsStore } from "./stores/settings";
 import { useVaultStore } from "./stores/vault";
 import { useNotesIndexStore } from "./stores/notesIndex";
-import { useEditorStore } from "./stores/editor";
 import { useUiStore } from "./stores/ui";
 import { useSyncStore } from "./stores/sync";
 import { useAgentStore } from "./stores/agent";
 import { useConsoleStore } from "./stores/console";
 import { useHotReloadStore } from "./stores/hotReload";
 import { seqFromEvent, useKeybindingsStore, CM_RESERVED_SEQS } from "./stores/keybindings";
-import { openDailyNote } from "./lib/actions";
 
+const VaultPicker = defineAsyncComponent(() => import("./views/VaultPicker.vue"));
 // 系统打开文件弹窗：仅该场景使用，懒加载以把 ~2KB 样式移出首屏 CSS（性能预算）
 const OpenChoiceDialog = defineAsyncComponent(
   () => import("./components/common/OpenChoiceDialog.vue"),
@@ -39,7 +38,6 @@ const OpenChoiceDialog = defineAsyncComponent(
 const settings = useSettingsStore();
 const vault = useVaultStore();
 const notesIndex = useNotesIndexStore();
-const editor = useEditorStore();
 const ui = useUiStore();
 const sync = useSyncStore();
 const agentStore = useAgentStore();
@@ -47,25 +45,39 @@ const consoleStore = useConsoleStore();
 const hotReload = useHotReloadStore();
 const kb = useKeybindingsStore();
 
+let syncTimer: ReturnType<typeof setInterval> | null = null;
+let lastSyncAt = 0;
+let unVaultChanged: (() => void) | null = null;
+let unOsOpen: (() => void) | null = null;
+let unIndexed: (() => void) | null = null;
+
 onMounted(async () => {
   await settings.init();
   kb.init();
   await sync.init();
   agentStore.bindEvents();
   consoleStore.bindEvents();
-  applyCssSnippets();
+  void applyCssSnippets();
   window.addEventListener("emd-snippets-changed", applyCssSnippets);
 
-  // 定时同步（settings.sync_interval_minutes > 0 时启用）
-  setInterval(() => {
+  // 定时同步（按 settings.sync_interval_minutes 实际分钟数触发，而非每分钟无条件触发）
+  syncTimer = setInterval(() => {
     const min = settings.data.sync_interval_minutes;
-    if (min > 0 && vault.opened && !sync.running && settings.data.active_mcp) {
-      sync.syncNow();
+    const now = Date.now();
+    if (
+      min > 0 &&
+      vault.opened &&
+      !sync.running &&
+      settings.data.active_mcp &&
+      now - lastSyncAt >= min * 60_000
+    ) {
+      lastSyncAt = now;
+      void sync.syncNow();
     }
-  }, 60_000);
+  }, 30_000);
 
   // 索引增量事件：镜像更新 + 刷新文件树受影响目录
-  api.onVaultChanged((payload) => {
+  unVaultChanged = await api.onVaultChanged((payload) => {
     notesIndex.applyVaultChanged(payload);
     // B6：源码变更交给热部署编排（内部去抖，只排期不阻塞）
     if (payload.code_changed.length > 0) {
@@ -74,13 +86,22 @@ onMounted(async () => {
     if (payload.code_changed.length > 0 || payload.updated.length > 0 || payload.removed.length > 0) {
       vault.refreshVcsSoon();
     }
-    for (const rel of [
+    // 按父目录去重后再刷新文件树，避免构建/切换分支批量改动 50 个文件时发 50 次重复 list_dir IPC
+    const parentDirs = new Set<string>();
+    const allChanged = [
       ...payload.updated.map((u) => u.path),
       ...payload.removed,
       ...payload.canvas_changed,
       ...payload.graph_changed,
-    ]) {
-      vault.refreshParents(rel);
+      ...payload.code_changed,
+    ];
+    for (const rel of allChanged) {
+      const idx = rel.lastIndexOf("/");
+      const parent = idx === -1 ? "" : rel.slice(0, idx);
+      if (!parentDirs.has(parent)) {
+        parentDirs.add(parent);
+        void vault.refreshParents(rel);
+      }
     }
     if (payload.canvas_changed.length > 0) {
       for (const c of payload.canvas_changed) {
@@ -95,10 +116,10 @@ onMounted(async () => {
   });
 
   // 系统打开文件：运行中右键/双击 → 事件转发
-  api.onOsOpenFile((path) => openOsFile(path));
+  unOsOpen = await api.onOsOpenFile((path) => openOsFile(path));
 
   // 后台索引完成 → 同步笔记镜像（代码索引在命令层直读，无需镜像）
-  void api.onWorkspaceIndexed(async () => {
+  unIndexed = await api.onWorkspaceIndexed(async () => {
     try {
       notesIndex.setNotes(await api.getAllNotes());
     } catch {
@@ -106,11 +127,30 @@ onMounted(async () => {
     }
   });
 
-  // 自动恢复上次 vault（启动参数带文件时优先打开文件）
-  const pending = await api.getPendingFile();
-  if (pending) {
-    await openOsFile(pending);
-    return;
+  // 启动目标优先级：--vault 目录 > 系统打开文件 > --new-window 欢迎页 > 恢复上次项目
+  try {
+    const target = await invoke<{ kind: string; path: string | null }>("get_startup_target");
+    if (target.kind === "file" && target.path) {
+      openOsFile(target.path);
+      return;
+    }
+    if (target.kind === "vault" && target.path) {
+      try {
+        await vault.open(target.path);
+      } catch (e) {
+        ui.notify(`打开目录失败：${String(e)}`, "error");
+      }
+      return;
+    }
+    if (target.kind === "picker") {
+      return;
+    }
+  } catch {
+    const pending = await api.getPendingFile();
+    if (pending) {
+      openOsFile(pending);
+      return;
+    }
   }
   const last = settings.data.last_vault;
   if (last) {
@@ -121,6 +161,14 @@ onMounted(async () => {
       await settings.persist();
     }
   }
+});
+
+onUnmounted(() => {
+  if (syncTimer) clearInterval(syncTimer);
+  window.removeEventListener("emd-snippets-changed", applyCssSnippets);
+  unVaultChanged?.();
+  unOsOpen?.();
+  unIndexed?.();
 });
 
 /** 打开模式选择弹窗状态 */
@@ -136,43 +184,11 @@ function openOsFile(abs: string) {
   openChoice.value = { visible: true, path: abs, fileName };
 }
 
-/** 用户选择后执行 */
-async function doOpen(mode: "vault" | "temp" | "cancel") {
+/** 用户选择后执行（懒加载处理模块，不占首屏包） */
+function doOpen(mode: "vault" | "temp" | "cancel") {
   const abs = openChoice.value.path;
   openChoice.value.visible = false;
-  if (mode === "cancel") {
-    await fallbackOpen();
-    return;
-  }
-  try {
-    const res =
-      mode === "vault"
-        ? await api.openPathFromOs(abs)
-        : await api.openAsTemp(abs);
-    vault.applyOpened(res.root, res.notes);
-    if (res.rel.toLowerCase().endsWith(".canvas")) {
-      ui.canvasPath = res.rel;
-      ui.view = "canvas";
-    } else {
-      // origin_abs：临时打开时记录原始文件，保存时自动回写（临时模式此前只写副本，原文件不变）
-      await editor.openNote(res.rel, null, res.origin_abs);
-      ui.view = "editor";
-    }
-  } catch (e) {
-    console.error("打开文件失败：", e);
-    await fallbackOpen();
-  }
-}
-
-async function fallbackOpen() {
-  const last = settings.data.last_vault;
-  if (last && !vault.opened) {
-    try {
-      await vault.open(last);
-    } catch {
-      /* 保持欢迎页 */
-    }
-  }
+  void import("./lib/appHelpers").then((m) => m.execOsOpenChoice(abs, mode));
 }
 
 // ---- 全局快捷键 ----
@@ -204,7 +220,17 @@ function onKeydown(e: KeyboardEvent) {
       if (!shiftDirty && lastShiftAt > 0 && now - lastShiftAt < 400) {
         lastShiftAt = 0;
         // 弹窗/命令面板等场景不打断；输入框里也不触发（否则打字时的双击 Shift 会弹搜索）
-        if (!isPlainFormField(e.target) && !ui.searchOpen && !ui.settingsOpen && !ui.newNoteOpen && vault.opened) {
+        if (
+          !isPlainFormField(e.target) &&
+          !ui.searchOpen &&
+          !ui.recentOpen &&
+          !ui.structureOpen &&
+          !ui.bookmarksOpen &&
+          !ui.settingsOpen &&
+          !ui.newNoteOpen &&
+          !ui.pkgOpen &&
+          vault.opened
+        ) {
           e.preventDefault();
           ui.openSearch("content");
         }
@@ -216,7 +242,9 @@ function onKeydown(e: KeyboardEvent) {
     return;
   }
   shiftDirty = true;
-  if (!(e.ctrlKey || e.metaKey)) return;
+  if (e.defaultPrevented) return;
+  const isFnKey = /^F\d{1,2}$/.test(e.key);
+  if (!(e.ctrlKey || e.metaKey || e.altKey || isFnKey)) return;
   // 输入框 / 普通文本域里不劫持快捷键，避免边打字边弹面板
   if (isPlainFormField(e.target)) return;
   const seq = seqFromEvent(e);
@@ -226,48 +254,7 @@ function onKeydown(e: KeyboardEvent) {
   const action = kb.reverse[seq];
   if (!action) return;
   e.preventDefault();
-  switch (action) {
-    case "fileSearch":
-      ui.openSearch("file");
-      break;
-    case "classSearch":
-      ui.openSearch("class");
-      break;
-    case "symbolSearch":
-      ui.openSearch("symbol");
-      break;
-    case "contentSearch":
-      ui.openSearch("content");
-      break;
-    case "newNote":
-      ui.openNewNote();
-      break;
-    case "daily":
-      openDailyNote();
-      break;
-    case "cycleMode":
-      editor.cycleMode();
-      break;
-    case "graph":
-      if (editor.isDirty) editor.save();
-      ui.view = ui.view === "graph" ? "editor" : "graph";
-      break;
-    case "settings":
-      ui.settingsOpen = true;
-      break;
-    case "save":
-      editor.save();
-      break;
-    case "nextTab":
-      editor.cycleTab(1);
-      break;
-    case "prevTab":
-      editor.cycleTab(-1);
-      break;
-    case "closeTab":
-      if (editor.activePath) void editor.closeTab(editor.activePath);
-      break;
-  }
+  void import("./lib/appHelpers").then((m) => m.dispatchGlobalShortcut(action));
 }
 
 // 首帧就绪耗时（自页面导航起点）：存 localStorage 供「关于」页展示
@@ -302,32 +289,9 @@ onMounted(() => {
 onMounted(() => window.addEventListener("keydown", onKeydown));
 onUnmounted(() => window.removeEventListener("keydown", onKeydown));
 
-/** 应用启用的 CSS 片段（配置目录 snippets/*.css → 注入 <style>） */
-async function applyCssSnippets() {
-  document.querySelectorAll("style[data-emd-snippet]").forEach((n) => n.remove());
-  try {
-    const files = await api.snippetFiles();
-    // settings 里没有记录的新文件自动补上（默认停用）
-    for (const f of files) {
-      if (!settings.data.css_snippets.find((s) => s.name === f)) {
-        settings.data.css_snippets.push({ name: f, enabled: false });
-      }
-    }
-    settings.data.css_snippets = settings.data.css_snippets.filter((s) =>
-      files.includes(s.name),
-    );
-    for (const s of settings.data.css_snippets) {
-      if (!s.enabled) continue;
-      const css = await api.readSnippetFile(s.name);
-      const style = document.createElement("style");
-      style.setAttribute("data-emd-snippet", s.name);
-      style.textContent = css;
-      document.head.appendChild(style);
-    }
-    await settings.persist();
-  } catch {
-    /* 片段目录不可用时静默 */
-  }
+/** 应用启用的 CSS 片段（懒加载，不阻塞首屏解析） */
+function applyCssSnippets() {
+  void import("./lib/appHelpers").then((m) => m.applyCssSnippets());
 }
 </script>
 

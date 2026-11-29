@@ -1,12 +1,13 @@
+import { markRaw } from "vue";
 import { defineStore } from "pinia";
 import { api } from "../ipc/tauri";
 import type { Backlink, NoteIndex, TagCount, VaultChangedPayload } from "../types";
 
-/** 索引镜像：后端推送增量更新，这里只做缓存视图 */
+/** 索引镜像：后端推送增量更新，这里只做缓存视图（markRaw 避免数千条 NoteIndex 被深度 Proxy 包装导致卡顿） */
 export const useNotesIndexStore = defineStore("notesIndex", {
   state: () => ({
-    notes: [] as NoteIndex[],
-    tags: [] as TagCount[],
+    notes: markRaw([] as NoteIndex[]),
+    tags: markRaw([] as TagCount[]),
   }),
   getters: {
     noteCount: (s) => s.notes.length,
@@ -27,7 +28,7 @@ export const useNotesIndexStore = defineStore("notesIndex", {
   },
   actions: {
     setNotes(notes: NoteIndex[]) {
-      this.notes = notes;
+      this.notes = markRaw(notes);
       this.refreshTags();
     },
     applyVaultChanged(payload: VaultChangedPayload) {
@@ -35,19 +36,19 @@ export const useNotesIndexStore = defineStore("notesIndex", {
       for (const n of this.notes) map[n.path] = n;
       for (const n of payload.updated) map[n.path] = n;
       for (const r of payload.removed) delete map[r];
-      this.notes = Object.values(map).sort((a, b) => a.path.localeCompare(b.path));
+      this.notes = markRaw(Object.values(map).sort((a, b) => a.path.localeCompare(b.path)));
       this.refreshTags();
     },
     async refreshTags() {
       try {
-        this.tags = await api.getTags();
+        this.tags = markRaw(await api.getTags());
       } catch {
-        this.tags = [];
+        this.tags = markRaw([]);
       }
     },
     async rebuild() {
       const notes = await api.rebuildIndex();
-      this.notes = notes;
+      this.notes = markRaw(notes);
       this.refreshTags();
       return notes;
     },

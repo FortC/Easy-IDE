@@ -1,14 +1,17 @@
+import { markRaw } from "vue";
 import { defineStore } from "pinia";
 import { api } from "../ipc/tauri";
 import type { DocEntry, DocsScanResult } from "../types";
 import { useEditorStore } from "./editor";
+import { useVaultStore } from "./vault";
 
 export type DocsGroupMode = "dir" | "smart" | "flat" | "date";
 
 /** 项目文档中心状态（知识库为项目维度，状态存 .easyide/md-assistant.json） */
 export const useDocsStore = defineStore("docs", {
   state: () => ({
-    entries: [] as DocEntry[],
+    entries: markRaw([] as DocEntry[]),
+    scannedRoot: "",
     categories: [] as string[],
     knowledgeDirs: [] as [string, string][],
     aiToolDirs: "",
@@ -29,11 +32,14 @@ export const useDocsStore = defineStore("docs", {
     unclassifiedCount: (s) => s.entries.filter((e) => !e.category).length,
   },
   actions: {
-    async scan() {
+    async scan(force = true) {
+      const root = useVaultStore().root || "";
+      if (!force && this.scannedRoot === root && this.entries.length > 0) return;
       this.loading = true;
       try {
         const res: DocsScanResult = await api.docsScan();
-        this.entries = res.entries;
+        this.entries = markRaw(res.entries);
+        this.scannedRoot = root;
         this.categories = res.categories;
         this.knowledgeDirs = res.state.knowledge_dirs;
         this.aiToolDirs = res.state.ai_tool_dirs;

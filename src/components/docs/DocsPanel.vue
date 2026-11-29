@@ -2,7 +2,10 @@
   <div class="docs-panel">
     <div class="emd-panel-header">
       <span>{{ t("ab.docs") }}</span>
-      <span class="dc-count">{{ docs.visibleEntries.length }}</span>
+      <span class="dc-count">{{ filteredEntries.length }}</span>
+      <button class="dc-head-btn" :title="t('fe.newNote')" @click="ui.openNewNote()">
+        <Icon name="plus" :size="13" />
+      </button>
     </div>
 
     <!-- 工具栏 -->
@@ -16,8 +19,16 @@
         <option value="flat">{{ t("dc.g.flat") }}</option>
         <option value="date">{{ t("dc.g.date") }}</option>
       </select>
-      <button class="dc-tool-btn" :title="t('dc.aiClassify')" :disabled="!!docs.classify" @click="runAiClassify">
-        <Icon name="play" :size="13" />
+      <button
+        v-if="docs.groupMode !== 'flat' && groups.length > 0"
+        class="dc-tool-btn"
+        :title="allExpanded ? '全部折叠' : '全部展开'"
+        @click="toggleExpandAll"
+      >
+        <Icon :name="allExpanded ? 'minimize-2' : 'maximize-2'" :size="12" />
+      </button>
+      <button class="dc-tool-btn is-ai" :title="t('dc.aiClassify')" :disabled="!!docs.classify" @click="runAiClassify">
+        <Icon name="zap" :size="13" />
       </button>
       <button class="dc-tool-btn" :title="t('dc.agents')" @click="runAgents">
         <Icon name="file-code" :size="13" />
@@ -29,6 +40,20 @@
         @click="settingsOpen = !settingsOpen"
       >
         <Icon name="settings" :size="13" />
+      </button>
+    </div>
+    <!-- 即时筛选栏（按名称/路径/分类过滤） -->
+    <div class="dc-filter">
+      <Icon name="search" :size="12" class="dc-filter-ic" />
+      <input
+        v-model="docQueryRaw"
+        type="text"
+        class="dc-filter-input"
+        placeholder="筛选文档、路径或分类…"
+        @keydown.esc="docQueryRaw = ''"
+      />
+      <button v-if="docQueryRaw" class="dc-filter-x" @click="docQueryRaw = ''">
+        <Icon name="x" :size="11" />
       </button>
     </div>
     <div v-if="docs.classify" class="dc-progress">
@@ -59,53 +84,42 @@
       </button>
     </div>
 
-    <!-- 文档树 -->
-    <div class="dc-tree">
-      <template v-if="docs.groupMode !== 'flat'">
-        <div v-for="g in groups" :key="g.key" class="dc-group">
-          <div
-            class="emd-tree-item dc-group-row"
-            @click="toggleGroup(g.key)"
-            @contextmenu.prevent="showMenu($event, null, g)"
-          >
-            <Icon :name="expanded.has(g.key) ? 'chevron-down' : 'chevron-right'" :size="12" />
-            <span class="dc-group-name">{{ g.label }}</span>
-            <span class="dc-group-count">{{ g.entries.length }}</span>
-          </div>
-          <template v-if="expanded.has(g.key)">
+    <!-- 文档树（虚拟滚动：大项目数千篇 md 全展开或平铺模式也仅渲染可视区 ~35 行） -->
+    <div ref="treeEl" class="dc-tree" @scroll.passive="onTreeScroll">
+      <div v-if="flatDocRows.length > 0" class="dc-spacer" :style="{ height: totalDocHeight + 'px' }">
+        <div class="dc-window" :style="{ transform: `translateY(${docOffsetY}px)` }">
+          <template v-for="row in visibleDocRows" :key="row.key">
             <div
-              v-for="e in g.entries"
-              :key="e.path"
-              class="emd-tree-item dc-file-row"
-              :class="{ 'is-active': e.path === editor.activePath }"
-              @click="openDoc(e)"
-              @contextmenu.prevent="showMenu($event, e, null)"
+              v-if="row.kind === 'group'"
+              class="emd-tree-item dc-group-row"
+              @click="toggleGroup(row.group.key)"
+              @contextmenu.prevent="showMenu($event, null, row.group)"
             >
-              <Icon :name="e.from_ai_dir ? 'settings-2' : 'file-text'" :size="13" class="dc-fileicon" />
-              <span class="dc-file-name">{{ e.name }}</span>
-              <span v-if="docs.groupMode === 'smart'" class="dc-file-dir">
-                {{ parentDir(e.path) }}
+              <Icon :name="expanded.has(row.group.key) ? 'chevron-down' : 'chevron-right'" :size="12" />
+              <span class="dc-group-name">{{ row.group.label }}</span>
+              <span class="dc-group-count">{{ row.group.entries.length }}</span>
+            </div>
+            <div
+              v-else
+              class="emd-tree-item dc-file-row"
+              :class="{ 'is-active': row.entry.path === editor.activePath, 'is-flat': row.flat }"
+              :title="row.entry.path"
+              draggable="true"
+              @dragstart="onDocDragStart($event, row.entry)"
+              @click="openDoc(row.entry)"
+              @contextmenu.prevent="showMenu($event, row.entry, null)"
+            >
+              <Icon :name="row.entry.from_ai_dir ? 'settings-2' : 'file-text'" :size="13" class="dc-fileicon" />
+              <span class="dc-file-name">{{ row.entry.name }}</span>
+              <span v-if="row.flat || docs.groupMode === 'smart'" class="dc-file-dir">
+                {{ parentDir(row.entry.path) }}
               </span>
             </div>
           </template>
         </div>
-      </template>
-      <template v-else>
-        <div
-          v-for="e in docs.visibleEntries"
-          :key="e.path"
-          class="emd-tree-item dc-file-row"
-          :class="{ 'is-active': e.path === editor.activePath }"
-          @click="openDoc(e)"
-          @contextmenu.prevent="showMenu($event, e, null)"
-        >
-          <Icon :name="e.from_ai_dir ? 'settings-2' : 'file-text'" :size="13" class="dc-fileicon" />
-          <span class="dc-file-name">{{ e.name }}</span>
-          <span class="dc-file-dir">{{ parentDir(e.path) }}</span>
-        </div>
-      </template>
-      <div v-if="!docs.loading && docs.visibleEntries.length === 0" class="dc-empty">
-        {{ t("dc.empty") }}
+      </div>
+      <div v-else-if="!docs.loading && filteredEntries.length === 0" class="dc-empty">
+        {{ docQueryRaw ? "无匹配文档" : t("dc.empty") }}
       </div>
       <div v-if="docs.loading" class="dc-empty">{{ t("dc.scanning") }}</div>
     </div>
@@ -145,9 +159,18 @@
     <transition name="emd-fade">
       <div v-if="result.visible" class="emd-modal-bg" @click.self="result.visible = false">
         <div class="emd-modal dc-result">
-          <div class="dc-result-title">{{ t("dc.aiResult") }} · {{ result.opLabel }} · {{ result.docName }}</div>
+          <div class="dc-result-head">
+            <div class="dc-result-title">{{ t("dc.aiResult") }} · {{ result.opLabel }} · {{ result.docName }}</div>
+            <button class="dc-result-x" @click="result.visible = false">
+              <Icon name="x" :size="14" />
+            </button>
+          </div>
           <textarea v-model="result.text" class="dc-result-area" readonly />
           <div class="dc-result-actions">
+            <button class="emd-btn" @click="continueInAiPanel">
+              <Icon name="zap" :size="12" /> 转入 AI 面板追问
+            </button>
+            <div class="dc-result-spacer" />
             <button class="emd-btn" @click="copyResult">{{ t("dc.copy") }}</button>
             <button class="emd-btn" @click="appendResult">{{ t("dc.append") }}</button>
             <button class="emd-btn emd-btn-accent" @click="saveAsNew">{{ t("dc.saveAs") }}</button>
@@ -180,6 +203,30 @@ const knowledgeEdit = ref<[string, string][]>([]);
 const aiDirsEdit = ref("");
 const aiDocsToggle = ref(false);
 const expanded = ref(new Set<string>());
+const docQueryRaw = ref("");
+const docQuery = ref("");
+let docQueryTimer: ReturnType<typeof setTimeout> | null = null;
+watch(docQueryRaw, (v) => {
+  if (docQueryTimer) clearTimeout(docQueryTimer);
+  if (docs.visibleEntries.length <= 150 || !v.trim()) {
+    docQuery.value = v;
+    return;
+  }
+  docQueryTimer = setTimeout(() => {
+    docQuery.value = v;
+  }, 120);
+});
+
+const filteredEntries = computed<DocEntry[]>(() => {
+  const q = docQuery.value.trim().toLowerCase();
+  if (!q) return docs.visibleEntries;
+  return docs.visibleEntries.filter(
+    (e) =>
+      e.name.toLowerCase().includes(q) ||
+      e.path.toLowerCase().includes(q) ||
+      (e.category ?? "").toLowerCase().includes(q),
+  );
+});
 
 const AI_OPS = computed(() => [
   { key: "summarize", label: t("dc.op.summarize") },
@@ -208,7 +255,7 @@ interface Group {
 
 /** 分组：按目录 / 智能分类 / 按日期（flat 在模板单独处理） */
 const groups = computed<Group[]>(() => {
-  const entries = docs.visibleEntries;
+  const entries = filteredEntries.value;
   if (docs.groupMode === "date") {
     const map = new Map<string, DocEntry[]>();
     for (const e of entries) {
@@ -269,6 +316,85 @@ const groups = computed<Group[]>(() => {
   return groupsOut;
 });
 
+const allExpanded = computed(
+  () => groups.value.length > 0 && groups.value.every((g) => expanded.value.has(g.key)),
+);
+
+const DOC_ROW_H = 26;
+const DOC_OVERSCAN = 10;
+const treeEl = ref<HTMLElement>();
+const docScrollTop = ref(0);
+const docViewportH = ref(600);
+let docScrollRaf = 0;
+let docResizeObs: ResizeObserver | null = null;
+let docResizeRaf = 0;
+
+type FlatDocRow =
+  | { kind: "group"; key: string; group: Group }
+  | { kind: "entry"; key: string; entry: DocEntry; flat: boolean };
+
+const flatDocRows = computed<FlatDocRow[]>(() => {
+  if (docs.groupMode === "flat") {
+    return filteredEntries.value.map((entry) => ({
+      kind: "entry" as const,
+      key: entry.path,
+      entry,
+      flat: true,
+    }));
+  }
+  const rows: FlatDocRow[] = [];
+  for (const g of groups.value) {
+    rows.push({ kind: "group", key: `g:${g.key}`, group: g });
+    if (!expanded.value.has(g.key)) continue;
+    for (const entry of g.entries) {
+      rows.push({ kind: "entry", key: entry.path, entry, flat: false });
+    }
+  }
+  return rows;
+});
+
+const totalDocHeight = computed(() => flatDocRows.value.length * DOC_ROW_H);
+const docStartIdx = computed(() => Math.max(0, Math.floor(docScrollTop.value / DOC_ROW_H) - DOC_OVERSCAN));
+const docEndIdx = computed(() =>
+  Math.min(flatDocRows.value.length, Math.ceil((docScrollTop.value + docViewportH.value) / DOC_ROW_H) + DOC_OVERSCAN),
+);
+const docOffsetY = computed(() => docStartIdx.value * DOC_ROW_H);
+const visibleDocRows = computed(() => flatDocRows.value.slice(docStartIdx.value, docEndIdx.value));
+
+function onTreeScroll() {
+  if (docScrollRaf) return;
+  docScrollRaf = requestAnimationFrame(() => {
+    docScrollRaf = 0;
+    if (treeEl.value) docScrollTop.value = treeEl.value.scrollTop;
+  });
+}
+
+function onDocDragStart(ev: DragEvent, e: DocEntry) {
+  ev.dataTransfer?.setData(
+    "application/x-easyide-path",
+    JSON.stringify({ name: e.name, path: e.path, isDir: false, kind: "note" }),
+  );
+  if (ev.dataTransfer) ev.dataTransfer.effectAllowed = "copy";
+}
+
+function toggleExpandAll() {
+  if (allExpanded.value) {
+    expanded.value = new Set();
+  } else {
+    expanded.value = new Set(groups.value.map((g) => g.key));
+  }
+  docScrollTop.value = 0;
+  if (treeEl.value) treeEl.value.scrollTop = 0;
+}
+
+watch(docQuery, (q) => {
+  docScrollTop.value = 0;
+  if (treeEl.value) treeEl.value.scrollTop = 0;
+  if (q.trim()) {
+    expanded.value = new Set(groups.value.map((g) => g.key));
+  }
+});
+
 function toggleGroup(key: string) {
   const s = new Set(expanded.value);
   if (s.has(key)) s.delete(key);
@@ -310,9 +436,10 @@ const menuItems = computed<DropItem[]>(() => {
     ];
   }
   const items: DropItem[] = [
+    { key: "ai-add", label: "加入 AI 对话上下文", icon: "zap", hint: "@笔记" },
     { key: "open", label: t("dc.open"), icon: "file-text" },
     { key: "archive", label: t("dc.archive"), icon: "folder" },
-    { key: "aiOp", label: t("dc.aiOp"), icon: "play" },
+    { key: "aiOp", label: t("dc.aiOp"), icon: "zap" },
     { key: "chat", label: t("dc.chat"), icon: "link" },
     { key: "sep1", label: "", separator: true },
     { key: "copyPath", label: t("dc.copyPath") },
@@ -335,6 +462,10 @@ async function onMenuSelect(key: string) {
   }
   if (!e) return;
   switch (key) {
+    case "ai-add":
+      agentStore.attachFiles([{ name: e.name, path: e.path, kind: "note" }]);
+      ui.notify(`已将文档「${e.name}」加入 AI 对话`, "success");
+      break;
     case "open":
       await openDoc(e);
       break;
@@ -361,7 +492,10 @@ async function onMenuSelect(key: string) {
     }
     case "copyPath": {
       const root = await api.getVaultRoot();
-      void navigator.clipboard.writeText(root + "/" + e.path);
+      const sep = root.includes("\\") ? "\\" : "/";
+      const trimmedRoot = root.replace(/[\\/]+$/, "");
+      const relNative = sep === "\\" ? e.path.replace(/\//g, "\\") : e.path;
+      void navigator.clipboard.writeText(`${trimmedRoot}${sep}${relNative}`);
       break;
     }
     case "zip": {
@@ -467,7 +601,19 @@ async function runQuickOp(e: DocEntry, op: string) {
 
 async function copyResult() {
   await navigator.clipboard.writeText(result.text);
+  ui.notify(t("fe.copied"), "success");
   result.visible = false;
+}
+
+async function continueInAiPanel() {
+  const path = result.path;
+  const op = result.opLabel;
+  const text = result.text.trim();
+  result.visible = false;
+  agentStore.openPanel();
+  await agentStore.run(
+    `基于文档 \`${path}\` 刚才的「${op}」结果，请进一步补充细节或指出可以完善的地方：\n\n${text.slice(0, 3000)}`,
+  );
 }
 
 async function appendResult() {
@@ -475,6 +621,7 @@ async function appendResult() {
   const stamp = new Date().toLocaleString();
   const merged = `${content.replace(/\s+$/, "")}\n\n---\n\n## AI ${result.opLabel} · ${stamp}\n\n${result.text.trim()}\n`;
   await api.writeTextFile(result.path, merged);
+  editor.reloadDoc(result.path, merged);
   result.visible = false;
   await docs.scanSoon();
 }
@@ -517,22 +664,55 @@ async function saveAiDirs() {
 }
 
 // ---- 生命周期 ----
-onMounted(async () => {
-  await docs.scan();
-  // 首个分组默认展开
-  if (groups.value.length > 0) expanded.value = new Set([groups.value[0].key]);
-  unlistenProgress = await api.onDocsClassifyProgress((p) => {
-    if (docs.classify) docs.classify = p;
-  });
-  // md 文件变化 → 防抖重扫
-  unlistenVault = await api.onVaultChanged((payload) => {
-    if (payload.updated.length > 0 || payload.removed.length > 0) docs.scanSoon();
-  });
-});
-
+let unmounted = false;
 let unlistenVault: (() => void) | null = null;
 
+onMounted(async () => {
+  const el = treeEl.value;
+  if (el) {
+    docViewportH.value = el.clientHeight || 600;
+    docResizeObs = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect.height;
+      if (!h) return;
+      if (docResizeRaf) cancelAnimationFrame(docResizeRaf);
+      docResizeRaf = requestAnimationFrame(() => {
+        docResizeRaf = 0;
+        docViewportH.value = Math.ceil(h);
+      });
+    });
+    docResizeObs.observe(el);
+  }
+  await docs.scan(false);
+  if (unmounted) return;
+  // 首个分组默认展开
+  if (groups.value.length > 0 && expanded.value.size === 0) {
+    expanded.value = new Set([groups.value[0].key]);
+  }
+  const up = await api.onDocsClassifyProgress((p) => {
+    if (docs.classify) docs.classify = p;
+  });
+  if (unmounted) {
+    up();
+    return;
+  }
+  unlistenProgress = up;
+  // md 文件变化 → 防抖重扫
+  const uv = await api.onVaultChanged((payload) => {
+    if (payload.updated.length > 0 || payload.removed.length > 0) docs.scanSoon();
+  });
+  if (unmounted) {
+    uv();
+    return;
+  }
+  unlistenVault = uv;
+});
+
 onUnmounted(() => {
+  unmounted = true;
+  if (docQueryTimer) clearTimeout(docQueryTimer);
+  if (docScrollRaf) cancelAnimationFrame(docScrollRaf);
+  if (docResizeRaf) cancelAnimationFrame(docResizeRaf);
+  docResizeObs?.disconnect();
   unlistenProgress?.();
   unlistenVault?.();
 });
@@ -550,6 +730,23 @@ onUnmounted(() => {
   color: var(--text-faint);
   font-size: var(--font-ui-smaller);
 }
+.dc-head-btn {
+  width: 22px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-s);
+  color: var(--text-muted);
+  transition: background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
+}
+.dc-head-btn:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+.dc-head-btn:active {
+  transform: scale(0.94);
+}
 .dc-toolbar {
   display: flex;
   align-items: center;
@@ -557,6 +754,39 @@ onUnmounted(() => {
   padding: 6px 8px;
   border-bottom: 1px solid var(--background-modifier-border);
   flex-shrink: 0;
+}
+.dc-filter {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  flex-shrink: 0;
+}
+.dc-filter-ic {
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+.dc-filter-input {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  font-size: var(--font-ui-size);
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+.dc-filter-input:focus {
+  border-color: transparent;
+}
+.dc-filter-x {
+  color: var(--text-faint);
+  padding: 2px;
+  border-radius: var(--radius-s);
+}
+.dc-filter-x:hover {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
 }
 .dc-tool-btn {
   width: 26px;
@@ -566,12 +796,24 @@ onUnmounted(() => {
   justify-content: center;
   border-radius: var(--radius-s);
   color: var(--text-muted);
-  transition: background var(--anim-fast), color var(--anim-fast);
+  transition: background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
+}
+.dc-tool-btn.is-ai {
+  color: var(--text-accent);
 }
 .dc-tool-btn:hover:not(:disabled),
 .dc-tool-btn.is-active {
   background: var(--background-modifier-hover);
   color: var(--text-normal);
+}
+.dc-tool-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+@media (hover: none) {
+  .dc-head-btn:active,
+  .dc-tool-btn:active {
+    transform: none;
+  }
 }
 .dc-tool-btn:disabled {
   opacity: 0.5;
@@ -672,8 +914,21 @@ onUnmounted(() => {
   flex: 1;
   overflow-y: auto;
   padding: 4px 6px;
+  contain: strict;
+}
+.dc-spacer {
+  position: relative;
+  width: 100%;
+}
+.dc-window {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  will-change: transform;
 }
 .dc-group-row {
+  height: 26px;
   gap: 4px;
   font-weight: 600;
 }
@@ -688,7 +943,12 @@ onUnmounted(() => {
   font-size: var(--font-ui-smaller);
 }
 .dc-file-row {
+  height: 26px;
   gap: 5px;
+  padding-left: 18px;
+}
+.dc-file-row.is-flat {
+  padding-left: 8px;
 }
 .dc-fileicon {
   color: var(--text-faint);
@@ -768,10 +1028,29 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 10px;
 }
+.dc-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .dc-result-title {
   font-weight: 600;
   color: var(--text-normal);
   font-size: var(--font-ui-size);
+}
+.dc-result-x {
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-s);
+  color: var(--text-muted);
+}
+.dc-result-x:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
 }
 .dc-result-area {
   flex: 1;
@@ -782,7 +1061,10 @@ onUnmounted(() => {
 }
 .dc-result-actions {
   display: flex;
+  align-items: center;
   gap: 8px;
-  justify-content: flex-end;
+}
+.dc-result-spacer {
+  flex: 1;
 }
 </style>

@@ -1,47 +1,85 @@
-import { computed, onBeforeUnmount, onMounted, ref, type Ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch, type Ref } from "vue";
 
 /**
  * 轻量虚拟列表（自研，不引第三方 —— 见 AGENTS.md 禁重依赖）。
  * 仅适用于「等高行」场景（控制台输出、行号列表等）。
  *
  * 行高通过 probe 元素实测获取，因此兼容运行时字体缩放（--font-scale），
- * 不必把行高写死成常量。
+ * 不必把行高写死成常量；通过 watch 动态观察 viewport/probe，兼容 v-if 条件挂载。
  */
 export function useVirtualList(
   count: Ref<number>,
   probe: Ref<HTMLElement | undefined>,
-  opts: { overscan?: number; gap?: number } = {},
+  opts: { overscan?: number; gap?: number; viewport?: Ref<HTMLElement | undefined> } = {},
 ) {
   const overscan = opts.overscan ?? 8;
   const gap = opts.gap ?? 0;
 
-  const viewport = ref<HTMLElement | null>(null);
+  const viewport = opts.viewport ?? ref<HTMLElement | undefined>(undefined);
   const scrollTop = ref(0);
   const viewH = ref(0);
   const rowH = ref(18);
 
   let rowObserver: ResizeObserver | null = null;
   let viewObserver: ResizeObserver | null = null;
+  let rowRaf = 0;
+  let viewRaf = 0;
 
-  onMounted(() => {
-    // 行高实测：字号随 --font-scale 变化，写死常量会在缩放后错位
-    if (probe.value) {
+  watch(
+    probe,
+    (el) => {
+      if (rowRaf) {
+        cancelAnimationFrame(rowRaf);
+        rowRaf = 0;
+      }
+      rowObserver?.disconnect();
+      rowObserver = null;
+      if (!el) return;
+      const measure = () => {
+        const h = el.getBoundingClientRect().height;
+        if (h > 0 && h !== rowH.value) rowH.value = h;
+      };
+      measure();
       rowObserver = new ResizeObserver(() => {
-        const h = probe.value?.getBoundingClientRect().height ?? 0;
-        if (h > 0) rowH.value = h;
+        if (rowRaf) return;
+        rowRaf = requestAnimationFrame(() => {
+          rowRaf = 0;
+          measure();
+        });
       });
-      rowObserver.observe(probe.value);
-    }
-    if (viewport.value) {
+      rowObserver.observe(el);
+    },
+    { immediate: true },
+  );
+
+  watch(
+    viewport,
+    (el) => {
+      if (viewRaf) {
+        cancelAnimationFrame(viewRaf);
+        viewRaf = 0;
+      }
+      viewObserver?.disconnect();
+      viewObserver = null;
+      if (!el) return;
+      viewH.value = el.clientHeight || 200;
+      scrollTop.value = el.scrollTop;
       viewObserver = new ResizeObserver(() => {
-        viewH.value = viewport.value?.clientHeight ?? 0;
+        if (viewRaf) return;
+        viewRaf = requestAnimationFrame(() => {
+          viewRaf = 0;
+          const next = el.clientHeight || 200;
+          if (next !== viewH.value) viewH.value = next;
+        });
       });
-      viewObserver.observe(viewport.value);
-      viewH.value = viewport.value.clientHeight;
-    }
-  });
+      viewObserver.observe(el);
+    },
+    { immediate: true },
+  );
 
   onBeforeUnmount(() => {
+    if (rowRaf) cancelAnimationFrame(rowRaf);
+    if (viewRaf) cancelAnimationFrame(viewRaf);
     rowObserver?.disconnect();
     viewObserver?.disconnect();
   });

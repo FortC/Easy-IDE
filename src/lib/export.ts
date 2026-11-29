@@ -36,6 +36,10 @@ function renderExportMarkdown(content: string): string {
   return out;
 }
 
+function escHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
 /** markdown-it 实例（导出独立，避免预览插件副作用） */
 async function renderExportHtml(content: string): Promise<string> {
   const { default: MarkdownIt } = await import("markdown-it");
@@ -53,7 +57,7 @@ async function renderExportHtml(content: string): Promise<string> {
   const indexStore = useNotesIndexStore();
   for (const e of embeds) {
     const res = resolveTarget(e.target, indexStore.notes);
-    let replacement = `<blockquote>${tf("ex.embedMissing", { name: e.target })}</blockquote>`;
+    let replacement = `<blockquote>${escHtml(tf("ex.embedMissing", { name: e.target }))}</blockquote>`;
     if (res.path) {
       try {
         const raw = await api.readTextFile(res.path);
@@ -136,7 +140,7 @@ export async function exportHtml() {
   if (!path) return;
   let body = await renderExportHtml(editor.content);
   body = await inlineImages(body);
-  const title = noteTitle();
+  const title = escHtml(noteTitle());
   const doc = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -160,7 +164,7 @@ export async function exportPdf() {
   let body = await renderExportHtml(editor.content);
   const printRoot = document.getElementById("print-root");
   if (!printRoot) return;
-  printRoot.innerHTML = `<style>${exportCss()}</style><h1>${noteTitle()}</h1>${body}`;
+  printRoot.innerHTML = `<style>${exportCss()}</style><h1>${escHtml(noteTitle())}</h1>${body}`;
   document.body.classList.add("is-printing");
   window.print();
   const cleanup = () => {

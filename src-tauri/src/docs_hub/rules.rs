@@ -79,7 +79,7 @@ fn hit(text: &str, kw: &str) -> bool {
     if text.is_empty() || kw.is_empty() {
         return false;
     }
-    let ascii = kw.chars().all(|c| c.is_ascii());
+    let ascii = kw.is_ascii();
     let mut from = 0;
     while let Some(pos) = text[from..].find(kw) {
         let at = from + pos;
@@ -119,7 +119,7 @@ pub fn md_title(content: &str) -> Option<String> {
 /// 压缩空白后的前 max 字符摘要（移植 MdText.excerpt）
 pub fn md_excerpt(content: &str, max: usize) -> String {
     let mut flat: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
-    flat = flat.replace('#', "").replace('*', "").replace('`', "");
+    flat = flat.replace(['#', '*', '`'], "");
     if flat.chars().count() > max {
         flat.chars().take(max).collect()
     } else {

@@ -12,11 +12,11 @@
   --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, "Courier New",
     monospace;
 
-  /* 字号（Obsidian 默认：UI 13px，正文 16px） */
-  --font-scale: 0.925;
-  --font-ui-size: calc(13px * var(--font-scale));
-  --font-ui-smaller: calc(11px * var(--font-scale));
-  --font-ui-medium: calc(15px * var(--font-scale));
+  /* 字号（清晰舒适的 IDE 桌面比例：默认 UI 14px，辅助 12.5px，正文 16px） */
+  --font-scale: 1;
+  --font-ui-size: calc(14px * var(--font-scale));
+  --font-ui-smaller: calc(12.5px * var(--font-scale));
+  --font-ui-medium: calc(16px * var(--font-scale));
   --font-text-size: calc(16px * var(--font-scale));
 
   /* 圆角 */
@@ -72,10 +72,21 @@
   --graph-node: #a882ff;
   --graph-line: rgba(255, 255, 255, 0.14);
   --graph-text: #b3b3b3;
+
+  /* IDEA 风格版本控制状态色（修改蓝 / 新增绿 / 未跟踪棕红 / 删除灰 / 冲突红） */
+  --vcs-modified: #6897bb;
+  --vcs-added: #629755;
+  --vcs-untracked: #d1675a;
+  --vcs-deleted: #858585;
+  --vcs-conflict: #e93147;
+  --vcs-line-added-bg: rgba(98, 151, 85, 0.14);
+  --vcs-line-modified-bg: rgba(104, 151, 187, 0.17);
+  --vcs-line-deleted-bg: rgba(233, 49, 71, 0.12);
 }
 
 /* ---------- 暗色（Obsidian 默认） ---------- */
 [data-theme="dark"] {
+  color-scheme: dark;
   --background-primary: #1e1e1e;
   --background-primary-alt: #262626;
   --background-secondary: #161616;
@@ -128,10 +139,21 @@
   --graph-node: #a882ff;
   --graph-line: rgba(255, 255, 255, 0.14);
   --graph-text: #b3b3b3;
+
+  /* IDEA 风格版本控制状态色（修改蓝 / 新增绿 / 未跟踪棕红 / 删除灰 / 冲突红） */
+  --vcs-modified: #6897bb;
+  --vcs-added: #629755;
+  --vcs-untracked: #d1675a;
+  --vcs-deleted: #858585;
+  --vcs-conflict: #e93147;
+  --vcs-line-added-bg: rgba(98, 151, 85, 0.14);
+  --vcs-line-modified-bg: rgba(104, 151, 187, 0.17);
+  --vcs-line-deleted-bg: rgba(233, 49, 71, 0.12);
 }
 
 /* ---------- 亮色（Obsidian 默认） ---------- */
 [data-theme="light"] {
+  color-scheme: light;
   --background-primary: #ffffff;
   --background-primary-alt: #f2f3f5;
   --background-secondary: #f6f6f6;
@@ -184,6 +206,16 @@
   --graph-node: #705dcf;
   --graph-line: rgba(0, 0, 0, 0.14);
   --graph-text: #6e6e6e;
+
+  /* IDEA 风格版本控制状态色（亮色模式高对比度） */
+  --vcs-modified: #0032a0;
+  --vcs-added: #0a7700;
+  --vcs-untracked: #993300;
+  --vcs-deleted: #6c6c6c;
+  --vcs-conflict: #d32f2f;
+  --vcs-line-added-bg: rgba(10, 119, 0, 0.09);
+  --vcs-line-modified-bg: rgba(0, 50, 160, 0.08);
+  --vcs-line-deleted-bg: rgba(211, 47, 47, 0.09);
 }
 
 /* ---------- 基础重置与元素样式 ---------- */
@@ -211,6 +243,15 @@ body {
 
 ::selection {
   background: var(--selection-background);
+}
+
+/* 内容阅读区与代码/日志输出区允许自由选中与复制（覆盖 body 的防误选默认） */
+.md-body,
+.md-body *,
+pre,
+code {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 input,

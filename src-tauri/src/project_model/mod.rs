@@ -392,8 +392,13 @@ fn tasks_for(m: &ProjectModule, dir: &Path) -> Vec<ProjectTask> {
 }
 
 fn gradle_wrapper(dir: &Path) -> String {
-    // 仅判断模块目录 wrapper（Windows 优先 .bat），命令在 cmd 下可直接执行
-    if dir.join("gradlew.bat").is_file() || dir.join("gradlew").is_file() {
+    // Windows 下只认 gradlew.bat/.cmd（避免只有 Unix 脚本 gradlew 时直接执行失败）
+    let has_wrapper = if cfg!(windows) {
+        dir.join("gradlew.bat").is_file() || dir.join("gradlew.cmd").is_file()
+    } else {
+        dir.join("gradlew").is_file()
+    };
+    if has_wrapper {
         "gradlew".to_string()
     } else {
         "gradle".to_string()
@@ -469,7 +474,7 @@ fn scan_languages(root: &Path) -> Vec<String> {
         }
     }
     let mut langs: Vec<(usize, &str)> = counts.into_iter().map(|(k, v)| (v, k)).collect();
-    langs.sort_by(|a, b| b.0.cmp(&a.0));
+    langs.sort_by_key(|a| std::cmp::Reverse(a.0));
     langs.truncate(8);
     langs.into_iter().map(|(_, l)| l.to_string()).collect()
 }

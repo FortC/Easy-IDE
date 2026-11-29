@@ -67,7 +67,13 @@ fn rel_path(root: &Path, full: &Path) -> String {
 }
 
 /// 五级分类链：手动映射 → 知识库目录 → AI 工具目录 → AI 分类缓存(mtime 校验) → 规则打分 → 未分类
-fn classify_entry(root: &Path, state: &DocsState, rel: &str, mtime: u64) -> Option<String> {
+fn classify_entry(
+    root: &Path,
+    state: &DocsState,
+    ai_dirs: &HashSet<String>,
+    rel: &str,
+    mtime: u64,
+) -> Option<String> {
     if let Some(c) = manual_category(rel, &state.dir_mapping) {
         return Some(c);
     }
@@ -79,11 +85,7 @@ fn classify_entry(root: &Path, state: &DocsState, rel: &str, mtime: u64) -> Opti
         }
     }
     // AI 工具目录子树（任一祖先目录命中名单）
-    let ai_dirs = ai_tool_dirs(state);
-    if rel
-        .split('/')
-        .any(|seg| ai_dirs.contains(seg))
-    {
+    if rel.split('/').any(|seg| ai_dirs.contains(seg)) {
         return Some(AI_DOCS_CATEGORY.to_string());
     }
     if let Some(rec) = state.ai_category.get(rel) {
@@ -117,6 +119,7 @@ fn read_head(full: &Path, max_bytes: u64) -> Result<String, std::io::Error> {
 /// 扫描项目内全部 md（排除忽略项），附带生效类别
 pub fn scan(root: &Path, state: &DocsState) -> Vec<DocEntry> {
     let mut out = Vec::new();
+    let ai_dirs = ai_tool_dirs(state);
     for entry in walkdir::WalkDir::new(root)
         .into_iter()
         .filter_entry(|e| e.depth() == 0 || !is_docs_excluded(&e.file_name().to_string_lossy()))
@@ -138,25 +141,22 @@ pub fn scan(root: &Path, state: &DocsState) -> Vec<DocEntry> {
             .single()
             .map(|t| t.format("%Y-%m-%d").to_string())
             .unwrap_or_default();
+        let category = classify_entry(root, state, &ai_dirs, &rel, mtime);
+        let from_ai_dir = category.as_deref() == Some(AI_DOCS_CATEGORY);
         out.push(DocEntry {
             path: rel.clone(),
-            name: entry
-                .file_name()
-                .to_string_lossy()
-                .to_string(),
+            name: entry.file_name().to_string_lossy().to_string(),
             mtime,
             size: meta.len(),
-            from_ai_dir: classify_entry(root, state, &rel, mtime)
-                .as_deref()
-                == Some(AI_DOCS_CATEGORY),
+            from_ai_dir,
             date_key,
-            category: classify_entry(root, state, &rel, mtime),
+            category,
         });
         if out.len() >= 5000 {
             break; // 与插件一致的上限保护
         }
     }
-    out.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
+    out.sort_by_key(|a| a.path.to_lowercase());
     out
 }
 
@@ -178,11 +178,11 @@ pub fn move_docs(
     paths: &[String],
     category: &str,
 ) -> Result<Vec<(String, String)>, String> {
-    let dir = root.join(category);
+    let dir = crate::state::ensure_writable_in_vault(root, category).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败：{}", e))?;
     let mut moved = Vec::new();
     for rel in paths {
-        let full = root.join(rel);
+        let full = crate::state::ensure_writable_in_vault(root, rel).map_err(|e| e.to_string())?;
         if !full.exists() {
             continue;
         }
@@ -195,6 +195,9 @@ pub fn move_docs(
             let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
             let (stem, ext) = split_ext(&file_name);
             target = dir.join(format!("{}-{}.{}", stem, stamp, ext));
+        }
+        if crate::state::is_protected_easyide_path(root, &target) {
+            return Err("不允许移动到受保护的系统目录".into());
         }
         if target == full {
             continue; // 已在目标位置
@@ -225,7 +228,7 @@ pub fn zip_docs(root: &Path, entries: &[(String, String)]) -> Result<String, Str
         .compression_method(zip::CompressionMethod::Deflated);
     let mut used: HashSet<String> = HashSet::new();
     for (rel, display) in entries {
-        let full = root.join(rel);
+        let Ok(full) = crate::state::safe_join(root, rel) else { continue };
         let Ok(bytes) = std::fs::read(&full) else { continue };
         // 清洗非法字符 + 去重
         let mut name: String = display
@@ -267,16 +270,20 @@ pub fn generate_agents(root: &Path, state: &DocsState) -> Result<String, String>
     let lib_res = state.knowledge_dirs.get("res").cloned().unwrap_or_default();
     let lib_err = state.knowledge_dirs.get("err").cloned().unwrap_or_default();
 
-    // 确保知识库目录存在
+    // 确保知识库目录存在（仅允许工作区内合法可写路径）
     for lib in [&lib_req, &lib_exa, &lib_res, &lib_err] {
         if !lib.is_empty() {
-            let _ = std::fs::create_dir_all(root.join(lib));
+            if let Ok(dir) = crate::state::ensure_writable_in_vault(root, lib) {
+                let _ = std::fs::create_dir_all(dir);
+            }
         }
     }
 
     let mut error_items: Vec<String> = Vec::new();
     if state.rule_avoid_err && !lib_err.is_empty() {
-        collect_error_items(&root.join(&lib_err), &mut error_items);
+        if let Ok(err_dir) = crate::state::safe_join(root, &lib_err) {
+            collect_error_items(&err_dir, &mut error_items);
+        }
     }
 
     let body = build_agents_body(state, &lib_req, &lib_exa, &lib_res, &lib_err, &error_items);
@@ -285,7 +292,8 @@ pub fn generate_agents(root: &Path, state: &DocsState) -> Result<String, String>
     } else {
         state.agents_target.trim().replace('\\', "/")
     };
-    let target = root.join(&target_rel);
+    let target = crate::state::ensure_writable_in_vault(root, &target_rel)
+        .map_err(|e| e.to_string())?;
     if let Some(parent) = target.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

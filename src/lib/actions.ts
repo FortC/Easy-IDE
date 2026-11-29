@@ -45,3 +45,26 @@ export async function openDailyNote(date = new Date()) {
 
   await vault.newNote(dir || null, name, content);
 }
+
+/** IDEA Shift+F10 / Shift+F9：运行或调试当前选中的运行配置 */
+export async function runOrDebugCurrent(mode: "run" | "debug") {
+  const [{ useRunConfigStore }, { useUiStore }] = await Promise.all([
+    import("../stores/runConfigs"),
+    import("../stores/ui"),
+  ]);
+  const rc = useRunConfigStore();
+  const ui = useUiStore();
+  if (!rc.loaded) await rc.load();
+  if (rc.selected) {
+    const r = await rc.execute(rc.selected.id, mode);
+    if (!r.ok && r.message) ui.notify(r.message, "error");
+  } else {
+    rc.dialogOpen = true;
+  }
+}
+
+/** IDEA Ctrl+F9：执行前后端免重启快速构建（小锤子） */
+export async function buildCurrentProject() {
+  const { quickHotBuild } = await import("./quickBuild");
+  await quickHotBuild("auto");
+}

@@ -211,7 +211,7 @@ export const useSavedActionsStore = defineStore("savedActions", {
         const r = await api.savedActionRun(a.command, a.background);
         // 登记到控制台并带上按钮信息，RunBar 才能显示「变绿 + 停止」
         consoleStore.trackSpawned(r.id, a.command, {
-          action: a.actionKey,
+          action: a.actionKey ?? `btn:${a.id}`,
           background: a.background,
           readyPattern: a.readyPattern,
           pid: r.pid,

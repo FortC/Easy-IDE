@@ -52,11 +52,13 @@ import Icon from "../common/Icon.vue";
 import { api } from "../../ipc/tauri";
 import { useSettingsStore } from "../../stores/settings";
 import { useVaultStore } from "../../stores/vault";
+import { useUiStore } from "../../stores/ui";
 import { listTemplates, type TemplateFile } from "../../lib/template";
 import { t, tf } from "../../i18n";
 
 const settings = useSettingsStore();
 const vault = useVaultStore();
+const ui = useUiStore();
 const templates = ref<TemplateFile[]>([]);
 const editing = ref<TemplateFile | null>(null);
 const editingContent = ref("");
@@ -71,14 +73,18 @@ async function refresh() {
 onMounted(refresh);
 
 async function createTpl() {
-  const name = prompt(t("tp2.namePh"));
+  const name = await ui.prompt(t("tp2.create"), { placeholder: t("tp2.namePh") });
   if (!name) return;
-  const rel = await api.createNote(dir(), name.trim(), "");
-  await vault.refreshParents(rel);
-  await refresh();
-  // 创建后直接进入编辑
-  const created = templates.value.find((x) => x.path === rel);
-  if (created) editTpl(created);
+  try {
+    const rel = await api.createNote(dir(), name.trim(), "");
+    await vault.refreshParents(rel);
+    await refresh();
+    // 创建后直接进入编辑
+    const created = templates.value.find((x) => x.path === rel);
+    if (created) editTpl(created);
+  } catch (e) {
+    ui.notify(String(e), "error");
+  }
 }
 
 function editTpl(tp: TemplateFile) {
@@ -93,7 +99,7 @@ async function saveTpl() {
 }
 
 async function deleteTpl(tp: TemplateFile) {
-  if (!confirm(tf("tp2.del", { name: t.name }))) return;
+  if (!(await ui.confirm(tf("tp2.del", { name: tp.name }), { title: t("c.delete"), danger: true }))) return;
   await api.deletePath(tp.path);
   await vault.refreshParents(tp.path);
   await refresh();

@@ -8,41 +8,40 @@
         class="titlebar-vault-btn"
         :title="t('vs.switch')"
         @pointerdown.stop
-        @click="vaultMenuOpen = !vaultMenuOpen"
+        @click="toggleVaultMenu"
       >
         <span class="titlebar-vault-prefix">{{ t("vs.prefix") }}</span>{{ vaultName }}
         <Icon name="chevron-down" :size="10" class="titlebar-vault-caret" />
       </button>
+      <button
+        v-if="vaultName"
+        class="titlebar-open-btn"
+        title="打开新目录（支持在独立新窗口打开）"
+        @pointerdown.stop
+        @click="triggerOpenDir"
+      >
+        <Icon name="folder-open" :size="13" />
+      </button>
     </div>
 
-    <!-- 知识库切换下拉 -->
-    <DropdownMenu
+    <!-- 项目切换与多窗口菜单（懒加载，不占首屏包） -->
+    <VaultSwitchMenu
+      v-if="vaultMenuMounted"
       :open="vaultMenuOpen"
-      :anchor="vaultBtn"
-      align="left"
-      :title="t('vs.switch')"
+      :anchor="vaultBtn ?? null"
+      :pick-seq="pickDirSeq"
       @close="vaultMenuOpen = false"
-    >
-      <button
-        v-for="v in vaultList"
-        :key="v.path"
-        class="tb-vault-item"
-        :class="{ 'is-current': v.path === vault.root }"
-        @click="switchVault(v.path)"
-      >
-        <Icon :name="v.path === vault.root ? 'check' : 'book'" :size="13" />
-        <span class="tb-vault-name">{{ v.name }}</span>
-      </button>
-      <div class="emd-dd-sep" />
-      <button class="tb-vault-item" @click="vaultMenuOpen = false; ui.view = 'editor'; vault.close()">
-        <Icon name="external-link" :size="13" />
-        <span>{{ t("vs.back") }}</span>
-      </button>
-    </DropdownMenu>
+    />
 
-    <!-- 全局搜索入口：点击唤起搜索面板 -->
+    <!-- 全局搜索入口：仅已打开项目时展示搜索框，欢迎页保持整行可拖拽 -->
     <div class="titlebar-search" data-tauri-drag-region>
-      <div class="ts-box" :title="t('tb.searchTitle')" @pointerdown.stop @click="openSearch">
+      <div
+        v-if="vault.opened"
+        class="ts-box"
+        :title="t('tb.searchTitle')"
+        @pointerdown.stop
+        @click="openSearch"
+      >
         <Icon name="search" :size="13" />
         <span class="ts-hint">{{ t("tb.searchHint") }}</span>
         <span class="ts-kbd">{{ t("tb.searchKbd") }}</span>
@@ -65,20 +64,21 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, defineAsyncComponent, onMounted, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import Icon from "./Icon.vue";
-import DropdownMenu from "./DropdownMenu.vue";
 import { useVaultStore } from "../../stores/vault";
 import { useUiStore } from "../../stores/ui";
 import { t } from "../../i18n";
-import type { VaultEntry } from "../../types";
+
+const VaultSwitchMenu = defineAsyncComponent(() => import("./VaultSwitchMenu.vue"));
 
 const vault = useVaultStore();
 const ui = useUiStore();
+const vaultMenuMounted = ref(false);
 const vaultMenuOpen = ref(false);
+const pickDirSeq = ref(0);
 const vaultBtn = ref<HTMLElement>();
-const vaultList = ref<VaultEntry[]>([]);
 
 const vaultName = computed(() => {
   if (!vault.opened || !vault.root) return "";
@@ -88,18 +88,17 @@ const vaultName = computed(() => {
 
 onMounted(async () => {
   await vault.loadVaultList();
-  vaultList.value = vault.vaultList;
 });
 
-async function switchVault(path: string) {
+function toggleVaultMenu() {
+  vaultMenuMounted.value = true;
+  vaultMenuOpen.value = !vaultMenuOpen.value;
+}
+
+function triggerOpenDir() {
+  vaultMenuMounted.value = true;
   vaultMenuOpen.value = false;
-  if (path === vault.root) return;
-  try {
-    if (vault.opened) await vault.close();
-    await vault.open(path);
-  } catch (e) {
-    console.error("switch vault failed:", e);
-  }
+  pickDirSeq.value++;
 }
 
 function openSearch() {
@@ -161,27 +160,27 @@ const closeWin = () => win.close();
 .titlebar-vault-caret {
   opacity: 0.6;
 }
-.tb-vault-item {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  width: 100%;
-  padding: 6px 10px;
+.titlebar-open-btn {
+  width: 24px;
+  height: 24px;
   border-radius: var(--radius-s);
-  color: var(--text-normal);
-  font-size: var(--font-ui-size);
-  text-align: left;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  transition: background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
 }
-.tb-vault-item:hover {
+.titlebar-open-btn:hover {
   background: var(--background-modifier-hover);
+  color: var(--text-normal);
 }
-.tb-vault-item.is-current {
-  color: var(--text-accent);
+.titlebar-open-btn:active {
+  transform: scale(0.94);
 }
-.tb-vault-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+@media (hover: none) {
+  .titlebar-open-btn:active {
+    transform: none;
+  }
 }
 .titlebar-search {
   flex: 1 1 auto;
@@ -251,6 +250,6 @@ const closeWin = () => win.close();
 }
 .tb-close:hover {
   background: var(--window-close);
-  color: #fff;
+  color: var(--text-on-accent);
 }
 </style>

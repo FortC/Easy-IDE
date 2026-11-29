@@ -82,6 +82,74 @@ pub async fn vcs_tags(
         .map_err(|e| format!("后台任务异常：{}", e))?
 }
 
+#[tauri::command]
+pub async fn vcs_branches(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: Option<String>,
+) -> Result<Vec<String>, String> {
+    let root = vault_root(&state)?;
+    let kind = parse_kind(kind);
+    tauri::async_runtime::spawn_blocking(move || vcs::branches(&app, &root, kind))
+        .await
+        .map_err(|e| format!("后台任务异常：{}", e))?
+}
+
+#[tauri::command]
+pub async fn vcs_exec_action(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action: String,
+    paths: Vec<String>,
+    message: Option<String>,
+    branch: Option<String>,
+    kind: Option<String>,
+) -> Result<vcs::VcsActionResult, String> {
+    let root = vault_root(&state)?;
+    let kind = parse_kind(kind);
+    tauri::async_runtime::spawn_blocking(move || {
+        vcs::exec_action(
+            &app,
+            &root,
+            kind,
+            &action,
+            &paths,
+            message.as_deref(),
+            branch.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("后台任务异常：{}", e))?
+}
+
+#[tauri::command]
+pub async fn vcs_file_line_changes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    kind: Option<String>,
+) -> Result<Vec<vcs::LineChange>, String> {
+    let root = vault_root(&state)?;
+    let kind = parse_kind(kind);
+    tauri::async_runtime::spawn_blocking(move || vcs::file_line_changes(&app, &root, kind, &path))
+        .await
+        .map_err(|e| format!("后台任务异常：{}", e))?
+}
+
+#[tauri::command]
+pub async fn vcs_blame(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    kind: Option<String>,
+) -> Result<Vec<vcs::BlameLine>, String> {
+    let root = vault_root(&state)?;
+    let kind = parse_kind(kind);
+    tauri::async_runtime::spawn_blocking(move || vcs::blame_file(&app, &root, kind, &path))
+        .await
+        .map_err(|e| format!("后台任务异常：{}", e))?
+}
+
 // ---------------- Maven ----------------
 
 /// B4 离线模块树：沿 <modules> 递归解析 pom.xml，不依赖 mvn，可离线秒开。
@@ -173,6 +241,20 @@ pub fn toolchain_refresh() -> Result<(), String> {
     Ok(())
 }
 
+/// 探测当前工作区 `.idea` 中的项目级 JDK / Maven / settings.xml / 本地仓库 / VM 参数，
+/// 供 设置 → 工具链 展示继承状态与「一键填入全局」。
+#[tauri::command]
+pub async fn idea_detect_project_config(
+    state: State<'_, AppState>,
+) -> Result<maven::IdeaProjectConfig, String> {
+    let Ok(root) = vault_root(&state) else {
+        return Ok(maven::IdeaProjectConfig::default());
+    };
+    tauri::async_runtime::spawn_blocking(move || maven::detect_idea_project_config(&root))
+        .await
+        .map_err(|e| format!("后台任务异常：{}", e))
+}
+
 /// B7-B 档：探测本地模型端点（设置 → AI → 本地模型 的「测试连接」按钮）。
 /// 纯网络探测，base 未给时回落已保存的设置。
 #[tauri::command]
@@ -237,4 +319,41 @@ pub async fn pkg_history(
     tauri::async_runtime::spawn_blocking(move || pkg::history(&root))
         .await
         .map_err(|e| format!("后台任务异常：{}", e))
+}
+
+#[tauri::command]
+pub fn pkg_batches_list(state: State<'_, AppState>) -> Result<Vec<pkg::PkgBatch>, String> {
+    let root = vault_root(&state)?;
+    Ok(pkg::list_batches(&root))
+}
+
+#[tauri::command]
+pub fn pkg_batches_save(
+    state: State<'_, AppState>,
+    batches: Vec<pkg::PkgBatch>,
+) -> Result<(), String> {
+    let root = vault_root(&state)?;
+    pkg::save_batches(&root, &batches)
+}
+
+#[tauri::command]
+pub async fn pkg_build_files(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    template: String,
+    batch_name: Option<String>,
+    include_raw: Option<bool>,
+) -> Result<pkg::PkgResult, String> {
+    let root = vault_root(&state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        pkg::build_from_paths(
+            &root,
+            &paths,
+            &template,
+            batch_name.as_deref(),
+            include_raw.unwrap_or(true),
+        )
+    })
+    .await
+    .map_err(|e| format!("后台任务异常：{}", e))?
 }

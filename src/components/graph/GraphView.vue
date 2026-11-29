@@ -240,7 +240,7 @@ async function onGraphMenu(key: string) {
     onSelectGraph(path);
     openDialog("rename", graphNameOf(path));
   } else if (key === "delete") {
-    if (!confirm(tf("gf.deleteConfirm", { name: graphNameOf(path) }))) return;
+    if (!(await ui.confirm(tf("gf.deleteConfirm", { name: graphNameOf(path) }), { title: t("c.delete"), danger: true }))) return;
     try {
       await api.deletePath(path);
       if (ui.graphPath === path) {
@@ -250,7 +250,7 @@ async function onGraphMenu(key: string) {
       }
       await refreshGraphs();
     } catch (e) {
-      alert(String(e));
+      ui.notify(String(e), "error");
     }
   }
 }
@@ -336,66 +336,77 @@ function cssVar(name: string): string {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
+let graphPalette = {
+  accent: "#8b6cef",
+  lineColor: "rgba(128,128,128,0.2)",
+  textColor: "#888888",
+  manual: false,
+};
+
 function render() {
   if (!container.value) return;
-  const accent = cssVar("--graph-node") || "#a882ff";
-  const lineColor = cssVar("--graph-line") || "rgba(255,255,255,0.14)";
-  const textColor = cssVar("--graph-text") || "#b3b3b3";
+  const accent = cssVar("--graph-node") || "#8b6cef";
+  const lineColor = cssVar("--graph-line") || "rgba(128,128,128,0.2)";
+  const textColor = cssVar("--graph-text") || "#888888";
   const bg = cssVar("--background-primary") || "#1e1e1e";
   const manual = isManual.value;
+  graphPalette = { accent, lineColor, textColor, manual };
 
   if (!fg) {
     fg = ForceGraph(container.value);
     fg
       .backgroundColor(bg)
       .nodeLabel((n: GNode & { label?: string }) =>
-        manual ? n.label || "" : `${n.title}${n.unresolved ? t("gf.uncreated") : ""}`,
+        graphPalette.manual ? n.label || "" : `${n.title}${n.unresolved ? t("gf.uncreated") : ""}`,
       )
       .nodeVal((n: GNode) => 2 + (n.degree / Math.max(1, maxDegree())) * 8)
       .nodeCanvasObject(
         (n: GNode & { label?: string; note?: string }, ctx: CanvasRenderingContext2D, globalScale: number) => {
+          const p = graphPalette;
           const r = 3 + (n.degree / Math.max(1, maxDegree())) * 6;
-          const isSel = manual && (n.id === selectedId.value || n.id === linkFrom.value);
+          const isSel = p.manual && (n.id === selectedId.value || n.id === linkFrom.value);
           ctx.beginPath();
           ctx.arc(n.x || 0, n.y || 0, r, 0, 2 * Math.PI);
-          if (manual) {
-            ctx.fillStyle = n.note ? accent : hexA(accent, 0.5);
+          if (p.manual) {
+            ctx.fillStyle = n.note ? p.accent : hexA(p.accent, 0.5);
           } else {
-            ctx.fillStyle = n.unresolved ? "rgba(150,150,150,0.45)" : accent;
+            ctx.fillStyle = n.unresolved ? "rgba(150,150,150,0.45)" : p.accent;
           }
           ctx.fill();
           if (isSel) {
-            ctx.strokeStyle = accent;
+            ctx.strokeStyle = p.accent;
             ctx.lineWidth = 2 / globalScale;
             ctx.stroke();
           }
-          const label = (manual ? n.label : n.title) ?? "";
-          if (manual || globalScale > 1.2 || n.degree > 0) {
+          const label = (p.manual ? n.label : n.title) ?? "";
+          if (p.manual || globalScale > 1.2 || n.degree > 0) {
             const text = label.length > 14 ? label.slice(0, 13) + "…" : label;
             ctx.font = `${10 / globalScale}px sans-serif`;
-            ctx.fillStyle = manual
+            ctx.fillStyle = p.manual
               ? n.note
-                ? textColor
-                : hexA(textColor, 0.65)
+                ? p.textColor
+                : hexA(p.textColor, 0.65)
               : n.unresolved
                 ? "rgba(150,150,150,0.8)"
-                : textColor;
+                : p.textColor;
             ctx.textAlign = "center";
             ctx.fillText(text, n.x || 0, (n.y || 0) + r + 10 / globalScale);
           }
         },
       )
-      .linkColor(() => lineColor)
+      .linkColor(() => graphPalette.lineColor)
       .linkWidth(0.8)
       .cooldownTime(2400)
       .onNodeClick((n: GNode & { note?: string }) => {
         if (!manual) {
           if (n.unresolved) {
-            if (confirm(t("gf.createConfirm").replace("{name}", n.title))) {
-              import("../../stores/vault").then(({ useVaultStore }) =>
-                useVaultStore().newNote(null, n.title),
-              );
-            }
+            void ui.confirm(t("gf.createConfirm").replace("{name}", n.title), { title: "新建笔记" }).then((ok) => {
+              if (ok) {
+                void import("../../stores/vault").then(({ useVaultStore }) =>
+                  useVaultStore().newNote(null, n.title),
+                );
+              }
+            });
             return;
           }
           openNote(n.id);
@@ -432,13 +443,15 @@ function render() {
       })
       .onEdgeClick((edge: { source: GNode; target: GNode }) => {
         if (!manual || !editMode.value) return;
-        if (!confirm(t("gf.deleteEdgeConfirm"))) return;
-        const s = typeof edge.source === "object" ? edge.source.id : edge.source;
-        const tg = typeof edge.target === "object" ? edge.target.id : edge.target;
-        doc.value!.edges = doc.value!.edges.filter(
-          (e) => !(e.source === s && e.target === tg) && !(e.source === tg && e.target === s),
-        );
-        mutateSaved();
+        void ui.confirm(t("gf.deleteEdgeConfirm"), { title: t("c.delete"), danger: true }).then((ok) => {
+          if (!ok || !doc.value) return;
+          const s = typeof edge.source === "object" ? edge.source.id : edge.source;
+          const tg = typeof edge.target === "object" ? edge.target.id : edge.target;
+          doc.value.edges = doc.value.edges.filter(
+            (e) => !(e.source === s && e.target === tg) && !(e.source === tg && e.target === s),
+          );
+          mutateSaved();
+        });
       })
       .onBackgroundClick((ev: MouseEvent) => {
         if (!manual || !editMode.value || tool.value !== "addNode") return;
@@ -459,6 +472,7 @@ function render() {
     fg.enableNodeDrag(manual);
   } else {
     fg.backgroundColor(bg);
+    fg.linkColor(() => graphPalette.lineColor);
     fg.enableNodeDrag(manual);
   }
   fg.graphData(JSON.parse(JSON.stringify(currentData.value)));
@@ -525,7 +539,7 @@ async function loadDoc(silent = false) {
     if (!Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) throw new Error("bad shape");
     doc.value = { version: 1, mode: "manual", nodes: parsed.nodes, edges: parsed.edges };
   } catch (e) {
-    if (!silent) alert(`${t("gf.loadFail")}: ${e}`);
+    if (!silent) ui.notify(`${t("gf.loadFail")}: ${e}`, "error");
     doc.value = { version: 1, mode: "manual", nodes: [], edges: [] };
   }
 }
@@ -705,7 +719,7 @@ async function onDialogConfirm(value: string) {
     } else if (mode === "bind" && nodeMenu.target) {
       const res = resolveTarget(v, indexStore.notes);
       if (!res.path) {
-        alert(t("gf.bindNotFound"));
+        ui.notify(t("gf.bindNotFound"), "error");
         return;
       }
       nodeMenu.target.note = res.path;
@@ -713,7 +727,7 @@ async function onDialogConfirm(value: string) {
       render();
     }
   } catch (e) {
-    alert(String(e));
+    ui.notify(String(e), "error");
   }
 }
 
@@ -788,22 +802,31 @@ function captureLivePositions() {
   }
 }
 
+let boundGraphPath = "";
+
 function scheduleSave() {
   if (!isManual.value || !doc.value) return;
+  boundGraphPath = ui.graphPath;
   if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(flushSave, 400);
+  const pathSnap = boundGraphPath;
+  const docSnap = JSON.stringify(doc.value, null, 2);
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    if (pathSnap) {
+      void api.writeTextFile(pathSnap, docSnap).catch((e) => ui.notify(`${t("gf.saveFail")}: ${e}`, "error"));
+    }
+  }, 400);
 }
 
-async function flushSave() {
-  if (saveTimer) {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-  }
-  if (!isManual.value || !doc.value) return;
+async function flushSave(targetPath = boundGraphPath || ui.graphPath) {
+  if (!saveTimer) return;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  if (!targetPath || !doc.value) return;
   try {
-    await api.writeTextFile(ui.graphPath, JSON.stringify(doc.value, null, 2));
+    await api.writeTextFile(targetPath, JSON.stringify(doc.value, null, 2));
   } catch (e) {
-    alert(`${t("gf.saveFail")}: ${e}`);
+    ui.notify(`${t("gf.saveFail")}: ${e}`, "error");
   }
 }
 
@@ -824,6 +847,8 @@ function onGraphChanged(e: Event) {
   if (path === ui.graphPath && !saveTimer) loadDoc(true);
 }
 
+let unsubSettings: (() => void) | null = null;
+
 onMounted(async () => {
   await refreshGraphs();
   await loadDoc();
@@ -835,10 +860,11 @@ onMounted(async () => {
   window.addEventListener("keydown", onEsc);
   window.addEventListener("emd-graph-changed", onGraphChanged);
   // 主题切换后重绘
-  settings.$subscribe(() => render());
+  unsubSettings = settings.$subscribe(() => render());
 });
 
 onBeforeUnmount(() => {
+  unsubSettings?.();
   flushSave();
   window.removeEventListener("resize", onResize);
   window.removeEventListener("keydown", onEsc);
@@ -855,7 +881,9 @@ onBeforeUnmount(() => {
 watch([currentData, showOrphans], () => render(), { deep: false });
 watch(
   () => ui.graphPath,
-  async () => {
+  async (next, prev) => {
+    if (prev) await flushSave(prev);
+    boundGraphPath = next;
     editMode.value = false;
     tool.value = "select";
     linkFrom.value = null;

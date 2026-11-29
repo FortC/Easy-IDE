@@ -23,7 +23,12 @@ withDefaults(
 <template>
   <button
     class="emd-btn"
-    :class="[`is-${variant}`, size === 'sm' && 'emd-btn-sm', iconOnly && 'is-icon']"
+    :class="[
+      `is-${variant}`,
+      variant === 'accent' && 'emd-btn-accent',
+      size === 'sm' && 'emd-btn-sm',
+      iconOnly && 'is-icon',
+    ]"
     :type="type"
     :disabled="disabled"
     :title="title"

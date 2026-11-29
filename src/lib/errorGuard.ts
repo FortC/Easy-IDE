@@ -40,8 +40,19 @@ export function summarize(err: unknown): string {
   }
 }
 
+/** 浏览器良性告警（如 Chromium/WebView2 布局帧内延迟投递的 ResizeObserver 通知），并非业务故障 */
+function isBenignBrowserNotice(msg: string): boolean {
+  const s = msg.trim();
+  if (!s) return true;
+  return (
+    s.includes("ResizeObserver loop completed with undelivered notifications") ||
+    s.includes("ResizeObserver loop limit exceeded")
+  );
+}
+
 function report(err: unknown, context: string) {
   const msg = summarize(err);
+  if (isBenignBrowserNotice(msg)) return;
   // 与上一次相同且在窗口内 → 不重复提示
   const key = `${context}:${msg}`;
   if (seen.has(key) || tooMany()) {
@@ -67,6 +78,10 @@ export function installErrorGuard(app: App) {
   window.addEventListener("error", (e) => {
     // 资源加载失败（如字体、图片）与脚本异常不同，不作为异常上报
     if (e.target !== window) return;
+    if (isBenignBrowserNotice(e.message || "")) {
+      e.preventDefault();
+      return;
+    }
     report(e.error ?? e.message, "脚本异常");
   });
 

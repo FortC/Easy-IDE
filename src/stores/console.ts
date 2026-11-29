@@ -1,4 +1,5 @@
 import { defineStore } from "pinia";
+import { markRaw } from "vue";
 import { api } from "../ipc/tauri";
 import { useUiStore } from "./ui";
 
@@ -7,12 +8,16 @@ export interface ConsoleLine {
   stderr: boolean;
 }
 
+export interface ConsoleProblem {
+  msg: string;
+  loc: string;
+  file?: string;
+  line?: number;
+}
+
 /**
  * 运行状态五态（B1/B2）
- *
- * ready 是关键：长驻进程（Spring Boot / vite dev）spawn 成功后进程还活着，
- * 但要等输出命中 readyPattern（如 `Started .* on port`）才算「就绪」。
- * 这样 UI 才能区分「正在启动」和「已启动可访问」。
+ * ready：长驻进程（Spring Boot / Tomcat / vite dev）输出命中 readyPattern 即就绪。
  */
 export type RunStatus = "running" | "ready" | "done" | "failed" | "killed";
 
@@ -22,20 +27,16 @@ export interface ConsoleRun {
   startedAt: number;
   status: RunStatus;
   code: number | null;
+  /** 非深度代理的普通行数组（配合 store.rev 帧合并刷新，避免数千行日志触发数千次 Vue Proxy 追踪） */
   lines: ConsoleLine[];
-  /** 操作系统进程 id（B1：启动后可立即显示，不必等退出） */
+  /** 增量解析缓存的问题列表（每行仅解析一次，O(1) 均摊） */
+  problems: ConsoleProblem[];
   pid: number;
-  /** 关联的动作 key（run / start / build…），供 B2 查「这个动作在不在跑」 */
   action?: string;
-  /** 触发它的按钮名（B2 在 UI 上显示「启动」而不是命令行） */
   label?: string;
-  /** 长驻进程标记：需要显式停止，不会自己退出 */
   background: boolean;
-  /** 就绪检测正则；命中则 running → ready */
   readyPattern?: string;
-  /** 就绪时刻 */
   readyAt?: number;
-  /** 用户是否主动停止过（用于把「我杀的」与「自己崩的」区分开） */
   stoppedByUser?: boolean;
 }
 
@@ -44,37 +45,117 @@ export interface SpawnOutcome {
   pid: number;
 }
 
-/** 单次输出扫描的步数上限：避免每行都全量重扫正则（长输出时是性能坑） */
-const READY_SCAN_WINDOW = 400;
+const MAX_LINES_PER_RUN = 3000;
+const MAX_PROBLEMS_PER_RUN = 200;
 
-function isReadyRun(run: ConsoleRun): boolean {
-  if (run.status !== "running" || !run.readyPattern) return false;
-  let re: RegExp;
+/** 缓存编译后的就绪正则，避免高频日志下反复 new RegExp */
+const readyRegexCache = new Map<string, RegExp | null>();
+function getReadyRegex(pattern?: string): RegExp | null {
+  if (!pattern) return null;
+  if (readyRegexCache.has(pattern)) return readyRegexCache.get(pattern) ?? null;
   try {
-    re = new RegExp(run.readyPattern, "i");
+    const re = new RegExp(pattern, "i");
+    readyRegexCache.set(pattern, re);
+    return re;
   } catch {
-    // 非法正则不该让整条命令崩掉，视为无就绪检测
-    return false;
+    readyRegexCache.set(pattern, null);
+    return null;
   }
-  const from = Math.max(0, run.lines.length - READY_SCAN_WINDOW);
-  return run.lines.slice(from).some((l) => !l.stderr && re.test(l.line));
 }
 
-/** 控制台：命令运行记录与输出流（事件驱动，全局唯一） */
+/** 识别真正的错误行（区分 Tomcat java.util.logging 写到 stderr 的普通「信息:」日志） */
+export function classifyLogLevel(line: string, stderr: boolean): "err" | "warn" | "normal" {
+  const trimmed = line.trim();
+  if (!trimmed) return "normal";
+  // 明确的 INFO / 信息 行（Tomcat JUL 默认把 INFO 打到 stderr，不应整屏标红）
+  if (/^(?:信息|INFO)\s*[:：]|\[INFO\]|\bINFO\b\s+\d+\s+---/.test(trimmed)) {
+    return "normal";
+  }
+  if (
+    /^(?:严重|SEVERE|FATAL|ERROR)\s*[:：]|\[(?:ERROR|FATAL)\]|\b(?:ERROR|FATAL|BUILD FAILURE)\b|Exception\b|Error:|Caused by:/i.test(
+      trimmed,
+    )
+  ) {
+    return "err";
+  }
+  if (/^(?:警告|WARNING|WARN)\s*[:：]|\[(?:WARNING|WARN)\]|\bWARN(?:ING)?\b/.test(trimmed)) {
+    return "warn";
+  }
+  // 堆栈帧 `at pkg.Class.method(File.java:123)` 或 `... 28 more`
+  if (/^(?:at\s+[\w.$]+\(|Caused by:|\.\.\.\s+\d+\s+more)/.test(trimmed)) {
+    return "err";
+  }
+  // Tomcat JUL 时间戳头行（如 `十一月 23, 2026 3:56:35 下午 org.apache...`）：自身不算错误，保持中性
+  if (/^\S+\s+\d{1,2},\s+\d{4}\s+\d{1,2}:\d{2}:\d{2}/.test(trimmed)) {
+    return "normal";
+  }
+  return stderr ? "err" : "normal";
+}
+
+function parseProblemLine(raw: string): ConsoleProblem | null {
+  const text = raw.trim();
+  if (!text) return null;
+  // Maven: [ERROR] /path/File.java:[12,5] msg
+  const mvn = text.match(/\[(?:ERROR|WARNING)\]\s+(.+?):\[(\d+),(\d+)\]\s+(.*)$/);
+  if (mvn) {
+    return {
+      loc: `${mvn[1].split(/[\\/]/).pop()}:${mvn[2]}`,
+      msg: mvn[4].trim(),
+      file: mvn[1].trim(),
+      line: Number(mvn[2]),
+    };
+  }
+  // Gradle / javac: /path/File.java:12: error: msg
+  const gradle = text.match(/^(.+?\.java):(\d+):?\s*(error|warning)?:?\s*(.*)$/i);
+  if (gradle && /error|warning/i.test(text)) {
+    return {
+      loc: `${gradle[1].split(/[\\/]/).pop()}:${gradle[2]}`,
+      msg: gradle[4].trim(),
+      file: gradle[1].trim(),
+      line: Number(gradle[2]),
+    };
+  }
+  // Java 异常 / 严重日志 / 构建失败（不把每条 `at ...` 堆栈帧都刷进问题列表，只抓异常头行）
+  if (
+    /^(?:严重|SEVERE|FATAL)\s*[:：]|\[(?:ERROR|FATAL)\]|\bBUILD FAILURE\b|^(?:[\w.$]+(?:Exception|Error))(?::|\s|$)|^Caused by:/i.test(
+      text,
+    )
+  ) {
+    return {
+      loc: "",
+      msg: text.replace(/^\[?(?:ERROR|WARNING|FATAL|SEVERE|严重)\]?[:：\s]*/i, "").slice(0, 220),
+    };
+  }
+  return null;
+}
+
+/** 帧合并待刷入队列（非响应式，避免 500 行/秒日志引发 500 次 Vue 更新） */
+let pendingBatch: { id: number; line: string; stderr: boolean }[] = [];
+let flushRaf: number | null = null;
+
+/** 控制台：命令运行记录与输出流（帧合并入队 + 增量解析，低 CPU/内存占用） */
 export const useConsoleStore = defineStore("console", {
   state: () => ({
     runs: [] as ConsoleRun[],
+    /** 每次帧合并刷新递增，驱动控制台按帧轻量重算 */
+    rev: 0,
+    _bound: false,
     _resolvers: {} as Record<number, (r: { code: number | null }) => void>,
+    _earlyEvents: {} as Record<
+      number,
+      { lines: ConsoleLine[]; exit?: { code: number | null }; ts: number }
+    >,
   }),
   getters: {
     /** 仍在跑（含已就绪的长驻进程） */
     running: (s) => s.runs.filter((r) => r.status === "running" || r.status === "ready"),
-    /** 仅「还在启动中」：用于区分 ▶ / ● 两种视觉态 */
+    /** 仅「还在启动中」 */
     starting: (s) => s.runs.filter((r) => r.status === "running"),
     /** 已就绪的长驻进程 */
     ready: (s) => s.runs.filter((r) => r.status === "ready"),
     /** 最近一次运行的末尾输出（修复报错场景用） */
     tail(): string {
+      void this.rev;
       const run = this.runs[this.runs.length - 1];
       if (!run) return "";
       return run.lines
@@ -82,7 +163,6 @@ export const useConsoleStore = defineStore("console", {
         .map((l) => l.line)
         .join("\n");
     },
-    /** 按动作 key 找「最近一条未结束的运行」—— B2 的 RunBar 状态真源 */
     activeOf(): (action: string) => ConsoleRun | undefined {
       return (action: string) => {
         for (let i = this.runs.length - 1; i >= 0; i--) {
@@ -92,7 +172,6 @@ export const useConsoleStore = defineStore("console", {
         return undefined;
       };
     },
-    /** 按动作 key 找「最近一次运行」（无论结束与否），用于显示上次退出码 */
     lastOf(): (action: string) => ConsoleRun | undefined {
       return (action: string) => {
         for (let i = this.runs.length - 1; i >= 0; i--) {
@@ -103,55 +182,98 @@ export const useConsoleStore = defineStore("console", {
     },
   },
   actions: {
-    /** 事件入口：App.vue 挂载时接线一次 */
-    bindEvents() {
-      void api.onConsoleOutput((e) => {
-        const run = this.runs.find((r) => r.id === e.id);
-        if (!run) return;
-        run.lines.push({ line: e.line, stderr: e.stderr });
-        if (run.lines.length > 2000) run.lines.splice(0, run.lines.length - 2000);
-        // 就绪检测：只在尚未 ready 时扫，且只扫末尾窗口
-        if (run.status === "running" && isReadyRun(run)) {
-          run.status = "ready";
-          run.readyAt = Date.now();
+    /** 帧合并刷入：把本帧所有到达的 stdout/stderr 行一次性写入，降低 ~10x CPU 开销 */
+    _flushBatch() {
+      flushRaf = null;
+      if (!pendingBatch.length) return;
+      const batch = pendingBatch;
+      pendingBatch = [];
+
+      const byId = new Map<number, ConsoleRun>();
+      for (const r of this.runs) byId.set(r.id, r);
+      const touched = new Set<ConsoleRun>();
+
+      for (let i = 0; i < batch.length; i++) {
+        const e = batch[i];
+        const run = byId.get(e.id);
+        if (!run) {
+          const slot = (this._earlyEvents[e.id] ??= { lines: [], ts: Date.now() });
+          slot.lines.push({ line: e.line, stderr: e.stderr });
+          continue;
         }
+        run.lines.push({ line: e.line, stderr: e.stderr });
+        touched.add(run);
+        // 增量就绪检测：同时检查 stdout 与 stderr（Tomcat JUL 启动成功日志走 stderr）
+        if (run.status === "running" && run.readyPattern) {
+          const re = getReadyRegex(run.readyPattern);
+          if (re && re.test(e.line)) {
+            run.status = "ready";
+            run.readyAt = Date.now();
+          }
+        }
+        // 增量问题抽取：每行仅正则匹配一次
+        if (run.problems.length < MAX_PROBLEMS_PER_RUN) {
+          const prob = parseProblemLine(e.line);
+          if (prob) run.problems.push(prob);
+        }
+      }
+
+      for (const run of touched) {
+        if (run.lines.length > MAX_LINES_PER_RUN) {
+          run.lines.splice(0, run.lines.length - MAX_LINES_PER_RUN);
+        }
+      }
+      this.rev++;
+    },
+    _scheduleFlush() {
+      if (flushRaf !== null) return;
+      if (typeof requestAnimationFrame === "function" && !document.hidden) {
+        flushRaf = requestAnimationFrame(() => this._flushBatch());
+      } else {
+        flushRaf = window.setTimeout(() => this._flushBatch(), 32);
+      }
+    },
+    bindEvents() {
+      if (this._bound) return;
+      this._bound = true;
+      void api.onConsoleOutput((e) => {
+        pendingBatch.push(e);
+        this._scheduleFlush();
       });
       void api.onConsoleExit((e) => {
+        // 退出前先同步排空当前缓冲，确保最后几行报错不丢
+        this._flushBatch();
         const run = this.runs.find((r) => r.id === e.id);
         if (run) {
-          // 被用户主动停止的进程退出码非 0，标 killed 以便 UI 区分「我杀的」与「自己崩的」
           if (e.code === 0 || e.code === null) run.status = "done";
           else if (run.stoppedByUser) run.status = "killed";
           else run.status = "failed";
           run.code = e.code;
+          this.rev++;
+        } else {
+          const slot = (this._earlyEvents[e.id] ??= { lines: [], ts: Date.now() });
+          slot.exit = { code: e.code };
         }
         this._resolvers[e.id]?.({ code: e.code });
         delete this._resolvers[e.id];
-        // B6：进程没了就得解除热部署接管，否则会反复去重启一个不存在的进程
-        // 动态 import 避免 hotReload → console → hotReload 的循环引用
         void import("./hotReload").then((m) => m.useHotReloadStore().unwatch(e.id));
       });
     },
-    /**
-     * 非阻塞启动（B1 核心）：spawn 成功后**立即返回**，不等进程退出。
-     *
-     * 这就是原来 AI 对话卡死的根因修复点：以前只有 `attach()`（阻塞到退出），
-     * 启动长驻进程会把 AI 主循环 await 到天荒地老。
-     */
     async spawn(
       command: string,
-      opts: { action?: string; background?: boolean; readyPattern?: string } = {},
+      opts: { action?: string; background?: boolean; readyPattern?: string; label?: string } = {},
     ): Promise<SpawnOutcome> {
       const r = await api.agentRunCommand(command);
       this._track(r.id, command, {
+        pid: r.pid,
         action: opts.action,
+        label: opts.label,
         background: opts.background ?? false,
         readyPattern: opts.readyPattern,
       });
       useUiStore().consoleVisible = true;
       return r;
     },
-    /** 把已 spawn 的命令纳入跟踪（配方快速通道 / 后台 spawn 复用） */
     _track(
       id: number,
       command: string,
@@ -163,34 +285,67 @@ export const useConsoleStore = defineStore("console", {
         label?: string;
       } = {},
     ) {
+      this._flushBatch();
       const existing = this.runs.find((r) => r.id === id);
       if (existing) {
-        // 已跟踪则补齐元信息（配方快速通道先 spawn 后track 的场景）
         existing.action = opts.action ?? existing.action;
         existing.background = opts.background ?? existing.background;
         existing.readyPattern = opts.readyPattern ?? existing.readyPattern;
         existing.label = opts.label ?? existing.label;
         if (opts.pid) existing.pid = opts.pid;
+        if (existing.status === "running" && existing.readyPattern) {
+          const re = getReadyRegex(existing.readyPattern);
+          if (re && existing.lines.slice(-400).some((l) => re.test(l.line))) {
+            existing.status = "ready";
+            existing.readyAt = Date.now();
+          }
+        }
+        this.rev++;
         return existing;
+      }
+      const early = this._earlyEvents[id];
+      delete this._earlyEvents[id];
+      const now = Date.now();
+      for (const k of Object.keys(this._earlyEvents)) {
+        const nid = Number(k);
+        if (now - this._earlyEvents[nid].ts > 15_000) delete this._earlyEvents[nid];
+      }
+      const initialLines = markRaw(early ? [...early.lines].slice(-MAX_LINES_PER_RUN) : []);
+      const initialProblems = markRaw<ConsoleProblem[]>([]);
+      for (const l of initialLines) {
+        if (initialProblems.length >= MAX_PROBLEMS_PER_RUN) break;
+        const p = parseProblemLine(l.line);
+        if (p) initialProblems.push(p);
       }
       const run: ConsoleRun = {
         id,
         pid: opts.pid ?? 0,
         command,
-        startedAt: Date.now(),
+        startedAt: now,
         status: "running",
         code: null,
-        lines: [],
+        lines: initialLines,
+        problems: initialProblems,
         action: opts.action,
         label: opts.label,
         background: opts.background ?? false,
         readyPattern: opts.readyPattern,
       };
+      if (early?.exit) {
+        run.code = early.exit.code;
+        run.status = early.exit.code === 0 || early.exit.code === null ? "done" : "failed";
+      } else if (run.readyPattern) {
+        const re = getReadyRegex(run.readyPattern);
+        if (re && run.lines.some((l) => re.test(l.line))) {
+          run.status = "ready";
+          run.readyAt = now;
+        }
+      }
       this.runs.push(run);
       if (this.runs.length > 30) this.runs.splice(0, this.runs.length - 30);
+      this.rev++;
       return run;
     },
-    /** 公开入口：把后端已 spawn 的进程登记进来（B5.2 按钮直接执行走这条） */
     trackSpawned(
       id: number,
       command: string,
@@ -206,56 +361,68 @@ export const useConsoleStore = defineStore("console", {
       useUiStore().consoleVisible = true;
       return r;
     },
-    /** 执行一次性命令：返回 Promise 在进程退出时结算；控制台自动弹出 */
     async run(command: string): Promise<{ code: number | null; tail: string }> {
       const r = await this.spawn(command);
       return this.waitExit(r.id);
     },
-    /** 挂载已 spawn 的命令并等待退出（仅一次性命令用；长驻进程绝不要 await 这个） */
     async attach(id: number, command: string): Promise<{ code: number | null; tail: string }> {
       if (!this.runs.find((r) => r.id === id)) this._track(id, command);
       return this.waitExit(id);
     },
-    /** 等待某条命令退出并返回尾部输出 */
-    async waitExit(id: number): Promise<{ code: number | null; tail: string }> {
+    async waitExit(id: number, timeoutMs = 600_000): Promise<{ code: number | null; tail: string }> {
       const run = this.runs.find((r) => r.id === id);
       if (run && run.status !== "running" && run.status !== "ready") {
         return { code: run.code, tail: this._tailOf(id) };
       }
       const code = await new Promise<number | null>((resolve) => {
-        this._resolvers[id] = (r) => resolve(r.code);
-        // 兜底：事件可能已错过（切面板/重载），每2s 查一次真实状态
-        const timer = setInterval(() => {
+        let settled = false;
+        const finish = (c: number | null) => {
+          if (settled) return;
+          settled = true;
+          clearInterval(timer);
+          clearTimeout(deadline);
+          delete this._resolvers[id];
+          resolve(c);
+        };
+        this._resolvers[id] = (r) => finish(r.code);
+        const timer = setInterval(async () => {
           const r = this.runs.find((x) => x.id === id);
           if (!r || (r.status !== "running" && r.status !== "ready")) {
-            clearInterval(timer);
-            clearTimeout(deadline);
-            resolve(r?.code ?? null);
-            delete this._resolvers[id];
+            finish(r?.code ?? null);
+            return;
+          }
+          try {
+            const live = await api.agentListRunning();
+            const hit = live.find((p) => p.id === id);
+            if (!hit || !hit.alive) {
+              if (r.status === "running" || r.status === "ready") {
+                r.status = r.stoppedByUser ? "killed" : "done";
+              }
+              finish(r.code);
+            }
+          } catch {
+            /* 忽略瞬时异常 */
           }
         }, 2000);
         const deadline = setTimeout(() => {
-          clearInterval(timer);
-          resolve(this.runs.find((r) => r.id === id)?.code ?? null);
-          delete this._resolvers[id];
-        }, 600_000);
+          finish(this.runs.find((r) => r.id === id)?.code ?? null);
+        }, timeoutMs);
       });
       return { code, tail: this._tailOf(id) };
     },
     _tailOf(id: number): string {
+      this._flushBatch();
       const run = this.runs.find((x) => x.id === id);
       return (run?.lines ?? [])
         .slice(-60)
         .map((l) => l.line)
         .join("\n");
     },
-    /** 停止某条命令（用户显式操作；与「停止 AI」是两个语义，B1 拆开了） */
     stop(id: number) {
       const run = this.runs.find((r) => r.id === id);
       if (run) run.stoppedByUser = true;
       void api.agentKillCommand(id);
     },
-    /** 兼容旧调用名 */
     kill(id: number) {
       this.stop(id);
     },
@@ -264,8 +431,16 @@ export const useConsoleStore = defineStore("console", {
         if (r.status === "running" || r.status === "ready") this.stop(r.id);
       }
     },
+    /** 清空日志（对标 IDEA：移除已结束记录，同时清空仍在运行进程的日志缓冲，便于观察下一次请求） */
     clear() {
-      this.runs = this.runs.filter((r) => r.status === "running" || r.status === "ready");
+      this._flushBatch();
+      const alive = this.runs.filter((r) => r.status === "running" || r.status === "ready");
+      for (const r of alive) {
+        r.lines.length = 0;
+        r.problems.length = 0;
+      }
+      this.runs = alive;
+      this.rev++;
     },
   },
 });

@@ -5,7 +5,7 @@
       <span class="jot-title">{{ title }}</span>
       <span v-if="editor.isDirty" class="jot-dirty" />
       <div class="jot-spacer" />
-      <button class="jot-btn" :title="t('ed.tag')" @pointerdown.stop @click="tagOpen = !tagOpen">
+      <button ref="tagBtn" class="jot-btn" :title="t('ed.tag')" @pointerdown.stop @click="tagOpen = !tagOpen">
         <Icon name="tag" :size="12" />
         {{ t("ed.tagTxt") }}
       </button>
@@ -59,7 +59,6 @@ const ui = useUiStore();
 const indexStore = useNotesIndexStore();
 const textareaRef = ref<HTMLTextAreaElement>();
 const content = ref("");
-let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let syncing = false;
 
 // 标签
@@ -143,8 +142,7 @@ async function quickAdd(tg: string) {
 }
 
 function closeJot() {
-  if (saveTimer) clearTimeout(saveTimer);
-  editor.save();
+  void editor.save();
   ui.view = "editor";
 }
 </script>
@@ -193,9 +191,11 @@ function closeJot() {
   border-radius: var(--radius-s);
   color: var(--text-muted);
   font-size: 12px;
-  transition: background var(--anim-fast);
+  transition: background var(--anim-hover), transform var(--anim-press);
 }
 .jot-btn:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+.jot-btn:active { transform: scale(0.96); }
+@media (hover: none) { .jot-btn:active { transform: none; } }
 .jot-textarea {
   flex: 1;
   resize: none;

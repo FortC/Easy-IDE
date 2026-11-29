@@ -1,7 +1,7 @@
 <template>
   <transition name="emd-fade">
     <div v-if="ui.settingsOpen" class="emd-modal-bg" @click.self="ui.settingsOpen = false">
-    <div class="emd-modal st-modal">
+    <div class="emd-modal st-modal" role="dialog" aria-modal="true" aria-label="设置">
       <div class="st-tabs">
         <BaseTabs v-model="tab" :items="tabItems" size="sm" aria-label="设置分类" />
       </div>
@@ -108,14 +108,34 @@
             </button>
             <span v-if="rebuilt" class="st-ok">{{ tf("st.rebuilt", { n: count }) }}</span>
           </div>
-          <div class="st-row st-actions-row">
+          <div class="st-row st-assoc-row">
             <label>{{ t("st.ctx") }}</label>
-            <button class="emd-btn" @click="regMenu(true)">
-              <Icon name="check" :size="13" /> {{ t('st.ctxReg') }}
-            </button>
-            <button class="emd-btn" @click="regMenu(false)">
-              <Icon name="x" :size="13" /> {{ t("st.ctxUnreg") }}
-            </button>
+            <div class="st-assoc-wrap">
+              <div class="st-assoc-chips">
+                <button
+                  v-for="ext in assocExts"
+                  :key="ext"
+                  class="st-assoc-chip"
+                  :class="{ 'is-picked': assocPicked.includes(ext) }"
+                  :title="assocTip(ext)"
+                  @click="toggleAssocExt(ext)"
+                >
+                  <span class="st-assoc-dot" :class="assocDotClass(ext)" />
+                  <span>.{{ ext }}</span>
+                </button>
+              </div>
+              <div class="st-assoc-ops">
+                <button class="emd-btn emd-btn-sm emd-btn-accent" :disabled="!assocPicked.length" @click="regMenu(true)">
+                  <Icon name="check" :size="12" /> {{ t("st.ctxReg") }}
+                </button>
+                <button class="emd-btn emd-btn-sm" @click="setDefaultApp">
+                  <Icon name="external-link" :size="12" /> {{ t("st.setDefault") }}
+                </button>
+                <button class="emd-btn emd-btn-sm" @click="regMenu(false)">
+                  <Icon name="x" :size="12" /> {{ t("st.ctxUnreg") }}
+                </button>
+              </div>
+            </div>
           </div>
           <p class="st-tip">
             {{ t("st.ctxTip") }}</p>
@@ -175,7 +195,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import Icon from "../common/Icon.vue";
 import BaseSegmented from "../common/BaseSegmented.vue";
 import BaseTabs from "../common/BaseTabs.vue";
@@ -197,10 +217,46 @@ import { t, tf } from "../../i18n";
 const ui = useUiStore();
 const settings = useSettingsStore();
 const indexStore = useNotesIndexStore();
-const tab = ref("general");
+const tab = ref(ui.settingsTab || "general");
 const rebuilt = ref(false);
 const count = ref(0);
 const dailyTemplates = ref<TemplateFile[]>([]);
+const assocExts = ["java", "pom", "xml", "md"] as const;
+const assocPicked = ref<string[]>(["java", "pom", "xml", "md"]);
+const assocMap = ref<Record<string, { registered: boolean; is_default: boolean }>>({});
+
+async function refreshAssocStatus() {
+  try {
+    const list = await api.getFileAssocStatus();
+    const m: Record<string, { registered: boolean; is_default: boolean }> = {};
+    for (const item of list) m[item.ext] = { registered: item.registered, is_default: item.is_default };
+    assocMap.value = m;
+  } catch {
+    /* 非 Windows 或预览环境静默 */
+  }
+}
+
+function toggleAssocExt(ext: string) {
+  if (assocPicked.value.includes(ext)) {
+    assocPicked.value = assocPicked.value.filter((x) => x !== ext);
+  } else {
+    assocPicked.value = [...assocPicked.value, ext];
+  }
+}
+
+function assocDotClass(ext: string): string {
+  const st = assocMap.value[ext];
+  if (st?.is_default) return "is-def";
+  if (st?.registered) return "is-reg";
+  return "";
+}
+
+function assocTip(ext: string): string {
+  const st = assocMap.value[ext];
+  if (st?.is_default) return `.${ext}：已设为 EasyIDE 默认打开`;
+  if (st?.registered) return `.${ext}：已注册到右键菜单与打开方式`;
+  return `.${ext}：尚未注册（点击勾选/取消）`;
+}
 
 const fontScales = [
   { key: "xs", label: "st.fsXs" },
@@ -262,9 +318,33 @@ const tabItems = computed(() => [
   { key: "about", label: t("st.about") },
 ]);
 
+function onKey(e: KeyboardEvent) {
+  if (e.key === "Escape" && ui.settingsOpen) {
+    e.stopPropagation();
+    ui.settingsOpen = false;
+  }
+}
+
 onMounted(async () => {
+  window.addEventListener("keydown", onKey);
   dailyTemplates.value = await listTemplates();
+  void refreshAssocStatus();
 });
+
+onUnmounted(() => {
+  window.removeEventListener("keydown", onKey);
+});
+
+watch(
+  () => ui.settingsOpen,
+  async (open) => {
+    if (open) {
+      if (ui.settingsTab) tab.value = ui.settingsTab;
+      dailyTemplates.value = await listTemplates();
+      void refreshAssocStatus();
+    }
+  },
+);
 
 async function persist() {
   await settings.persist();
@@ -280,17 +360,18 @@ async function setDefaultApp() {
   try {
     await api.openDefaultAppsSettings();
   } catch (e) {
-    alert(String(e));
+    ui.notify(String(e), "error");
   }
 }
 
 async function regMenu(register: boolean) {
   try {
-    if (register) await api.registerContextMenu();
+    if (register) await api.registerContextMenu(assocPicked.value);
     else await api.unregisterContextMenu();
-    alert(register ? t("st.ctxOk") : t("st.ctxRemoved"));
+    await refreshAssocStatus();
+    ui.notify(register ? t("st.ctxOk") : t("st.ctxRemoved"), "success");
   } catch (e) {
-    alert(`${t("st.opFail")}: ${e}`);
+    ui.notify(`${t("st.opFail")}: ${e}`, "error");
   }
 }
 
@@ -311,12 +392,12 @@ async function removeSnippet(name: string) {
 }
 
 async function addSnippet() {
-  const name = prompt(t("st.snippetName"));
+  const name = await ui.prompt(t("st.newSnippet"), { placeholder: t("st.snippetName") });
   if (!name) return;
   try {
     await api.createSnippetFile(name.trim());
   } catch (e) {
-    alert(String(e));
+    ui.notify(String(e), "error");
     return;
   }
   settings.data.css_snippets.push({ name: name.trim() + ".css", enabled: true });
@@ -327,8 +408,8 @@ async function addSnippet() {
 
 <style scoped>
 .st-modal {
-  width: 640px;
-  height: 480px;
+  width: min(740px, 92vw);
+  height: min(580px, 84vh);
 }
 .st-tabs {
   display: flex;
@@ -391,6 +472,11 @@ async function addSnippet() {
 .st-theme-card:active {
   transform: scale(0.96);
 }
+@media (hover: none) {
+  .st-theme-card:active {
+    transform: none;
+  }
+}
 .st-theme-card.is-on {
   border-color: var(--interactive-accent);
 }
@@ -443,5 +529,70 @@ async function addSnippet() {
   align-items: center;
   gap: 6px;
   color: var(--text-muted);
+}
+.st-assoc-row {
+  align-items: flex-start;
+}
+.st-assoc-wrap {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.st-assoc-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.st-assoc-chip {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--font-ui-smaller);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: border-color var(--anim-hover), background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
+}
+.st-assoc-chip:hover {
+  border-color: var(--background-modifier-border-hover);
+  color: var(--text-normal);
+}
+.st-assoc-chip.is-picked {
+  border-color: var(--interactive-accent);
+  background: var(--interactive-accent-hover-alt);
+  color: var(--text-normal);
+}
+.st-assoc-chip:active {
+  transform: scale(0.96);
+}
+@media (hover: none) {
+  .st-assoc-chip:active {
+    transform: none;
+  }
+}
+.st-assoc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  opacity: 0.45;
+}
+.st-assoc-dot.is-reg {
+  background: var(--interactive-accent);
+  opacity: 0.9;
+}
+.st-assoc-dot.is-def {
+  background: var(--text-success);
+  opacity: 1;
+}
+.st-assoc-ops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 </style>

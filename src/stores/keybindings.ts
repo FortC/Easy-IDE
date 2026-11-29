@@ -14,6 +14,15 @@ export const KB_ACTIONS: KbAction[] = [
   { id: "classSearch", label: () => t("sp.class"), def: "Ctrl+N" },
   { id: "symbolSearch", label: () => t("sp.symbol"), def: "Ctrl+Shift+Alt+N" },
   { id: "contentSearch", label: () => t("sp.content"), def: "Ctrl+Shift+F" },
+  { id: "gotoLine", label: () => t("sc.gotoLine"), def: "Ctrl+Alt+G" },
+  { id: "locateFile", label: () => t("sc.locateFile"), def: "Alt+F1" },
+  { id: "fileStructure", label: () => t("sc.fileStructure"), def: "Ctrl+F12" },
+  { id: "toggleProject", label: () => t("sc.toggleProject"), def: "Alt+1" },
+  { id: "toggleVcs", label: () => t("sc.toggleVcs"), def: "Alt+9" },
+  { id: "toggleTerminal", label: () => t("sc.toggleTerminal"), def: "Alt+F12" },
+  { id: "runCurrent", label: () => t("sc.runCurrent"), def: "Shift+F10" },
+  { id: "debugCurrent", label: () => t("sc.debugCurrent"), def: "Shift+F9" },
+  { id: "buildProject", label: () => t("sc.buildProject"), def: "Ctrl+F9" },
   { id: "newNote", label: () => t("sc.newNote"), def: "Ctrl+Alt+N" },
   { id: "daily", label: () => t("sc.daily"), def: "Ctrl+Shift+D" },
   { id: "cycleMode", label: () => t("sc.cycleMode"), def: "Ctrl+E" },
@@ -23,14 +32,32 @@ export const KB_ACTIONS: KbAction[] = [
   { id: "nextTab", label: () => t("sc.nextTab"), def: "Ctrl+Tab" },
   { id: "prevTab", label: () => t("sc.prevTab"), def: "Ctrl+Shift+Tab" },
   { id: "closeTab", label: () => t("tab.close"), def: "Ctrl+W" },
+  { id: "reopenTab", label: () => "恢复刚关闭的标签", def: "Ctrl+Shift+T" },
+  { id: "lastEdit", label: () => "跳转上次编辑位置", def: "Ctrl+Shift+Backspace" },
+  { id: "navBack", label: () => "导航后退", def: "Ctrl+Alt+ArrowLeft" },
+  { id: "navForward", label: () => "导航前进", def: "Ctrl+Alt+ArrowRight" },
+  { id: "toggleBookmark", label: () => "切换当前行书签", def: "F11" },
+  { id: "bookmarks", label: () => "书签列表", def: "Shift+F11" },
+  { id: "copyRef", label: () => "复制符号/行引用", def: "Ctrl+Alt+Shift+C" },
 ];
 
 /**
- * CodeMirror defaultKeymap 已占用的序列。编辑器聚焦时这些组合必须让给编辑器自身，
- * 否则会一次按键触发两个动作（例如 Mod-d = 选中下一个相同文本 vs 新建日记）。
+ * 开箱即用的 IDEA 兼容别名表：当用户未把对应键序列显式绑定给其它动作时，自动生效。
+ * 既保留 EasyIDE 默认键位（如 Ctrl+P / Ctrl+, / Ctrl+W），又让 IDEA 习惯（Ctrl+Shift+N / Ctrl+Alt+S / Ctrl+F4 / Alt+←/→）直接可用。
+ */
+export const IDEA_BUILTIN_ALIASES: Record<string, string> = {
+  "ctrl+shift+n": "fileSearch",
+  "ctrl+alt+s": "settings",
+  "ctrl+f4": "closeTab",
+  "alt+arrowleft": "prevTab",
+  "alt+arrowright": "nextTab",
+};
+
+/**
+ * CodeMirror 编辑器高频键位保留集合。编辑器聚焦时优先交给编辑器自身（如 IDEA 的 Ctrl+D 复制行 / Ctrl+Y 删除行 / Ctrl+F 查找 / Ctrl+R 替换）。
  * 见 App.vue 的 onKeydown 守卫。
  */
-export const CM_RESERVED_SEQS = new Set(["ctrl+d"]);
+export const CM_RESERVED_SEQS = new Set(["ctrl+d", "ctrl+y", "ctrl+f", "ctrl+r"]);
 
 /** 键序列规范化："ctrl+shift+alt+n" 形式（小写、顺序固定） */
 export function normalizeSeq(seq: string): string {
@@ -65,12 +92,15 @@ export const useKeybindingsStore = defineStore("keybindings", {
     bindings: {} as Record<string, string>,
   }),
   getters: {
-    /** 反查表：序列 → action id（冲突时后注册者覆盖，UI 侧另有冲突标记） */
+    /** 反查表：序列 → action id（用户/默认主绑定优先，未占用的键位回落 IDEA 兼容别名） */
     reverse(): Record<string, string> {
       const out: Record<string, string> = {};
       for (const a of KB_ACTIONS) {
         const seq = this.bindings[a.id];
         if (seq) out[seq] = a.id;
+      }
+      for (const [aliasSeq, actionId] of Object.entries(IDEA_BUILTIN_ALIASES)) {
+        if (!out[aliasSeq]) out[aliasSeq] = actionId;
       }
       return out;
     },
@@ -87,6 +117,16 @@ export const useKeybindingsStore = defineStore("keybindings", {
     async setBinding(id: string, seq: string) {
       const settings = useSettingsStore();
       settings.data.keybindings = { ...settings.data.keybindings, [id]: seq };
+      await settings.persist();
+      this.init();
+    },
+    async applyPreset(preset: Record<string, string>) {
+      const settings = useSettingsStore();
+      const next: Record<string, string> = {};
+      for (const [id, seq] of Object.entries(preset)) {
+        next[id] = normalizeSeq(seq);
+      }
+      settings.data.keybindings = next;
       await settings.persist();
       this.init();
     },

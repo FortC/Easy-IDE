@@ -65,7 +65,6 @@ const moduleButtons: ModuleBtn[] = [
   { key: "code", icon: "folder", title: "ab.code", name: "ab.name.code", kind: "panel" },
   { key: "docs", icon: "book", title: "ab.docs", name: "ab.name.docs", kind: "panel" },
   { key: "vcs", icon: "git-branch", title: "ab.vcs", name: "ab.name.vcs", kind: "panel" },
-  { key: "maven", icon: "package", title: "ab.maven", name: "ab.name.maven", kind: "panel" },
   { key: "notes", icon: "file-text", title: "ab.notes", name: "ab.name.notes", kind: "panel" },
   { key: "jots", icon: "pencil", title: "ab.jots", name: "ab.name.jots", kind: "panel" },
   { key: "tags", icon: "tag", title: "ab.tags", name: "ab.name.tags", kind: "panel" },
@@ -169,8 +168,11 @@ function activate(b: ModuleBtn) {
 .ab-btn:hover .ab-label {
   opacity: 1;
 }
-/* 触摸设备无 hover，保持纯图标 */
+/* 触摸设备无 hover，保持纯图标并禁按压缩放 */
 @media (hover: none) {
+  .ab-btn:active {
+    transform: none;
+  }
   .ab-btn:hover .ab-icon {
     opacity: 1;
   }

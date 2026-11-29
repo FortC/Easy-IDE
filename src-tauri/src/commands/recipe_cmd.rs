@@ -1,6 +1,7 @@
 //! 配方系统命令层（V2-P0）：
 //! - project_detect：项目模型探测（类型/模块/任务槽/指纹文件）
 //! - recipe_*：配方 CRUD + 状态检查 + 快速通道执行 + 使用记录
+//!
 //! 配方文件（.easyide/recipes/）由本模块独占写入，write_text_file 拒绝写该目录（防注入）。
 
 use crate::project_model::{self, ProjectModel};
@@ -73,7 +74,11 @@ pub async fn recipe_save(state: State<'_, AppState>, input: RecipeInput) -> Resu
         let mut recipe =
             store::load(&root, &id).unwrap_or_else(|| store::new_recipe(&input.action, &input.variant));
         recipe.command = input.command.trim().to_string();
-        recipe.cwd = input.cwd.trim().trim_start_matches('/').to_string();
+        let clean_cwd = input.cwd.trim().trim_start_matches('/').replace('\\', "/");
+        if !clean_cwd.is_empty() {
+            crate::state::safe_join(&root, &clean_cwd).map_err(|e| format!("配方工作目录非法：{}", e))?;
+        }
+        recipe.cwd = clean_cwd;
         recipe.env = input.env;
         recipe.expect.ready_pattern = input.ready_pattern.trim().to_string();
         recipe.expect.port = input.port;
@@ -234,12 +239,19 @@ pub fn saved_actions_list(state: State<'_, AppState>) -> Vec<crate::recipe::save
         .unwrap_or_default()
 }
 
-/// 覆盖写入全部保存的按钮（前端编辑后整体提交，避免逐条竞态）
+/// 覆盖写入全部保存的按钮（前端编辑后整体提交，避免逐条竞态；保存时同样校验危险命令）
 #[tauri::command]
 pub fn saved_actions_save(
     state: State<'_, AppState>,
     actions: Vec<crate::recipe::saved::SavedAction>,
 ) -> Result<(), String> {
+    for a in &actions {
+        if let Some(cmd) = a.command.as_deref() {
+            if let Some(why) = crate::commands::agent::is_dangerous(cmd) {
+                return Err(format!("危险命令不允许保存为按钮（{}）：{}", why, cmd));
+            }
+        }
+    }
     let root = vault_root(&state)?;
     let file = crate::recipe::saved::SavedActionsFile {
         version: 1,

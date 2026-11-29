@@ -8,11 +8,12 @@ use base64::Engine;
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, State};
 
 static TERM_SEQ: AtomicU32 = AtomicU32::new(1);
+static TERM_CREATING: AtomicBool = AtomicBool::new(false);
 static TERMINALS: Mutex<Option<HashMap<u32, TermHandle>>> = Mutex::new(None);
 
 struct TermHandle {
@@ -52,6 +53,32 @@ pub async fn terminal_create(
     if let Some(id) = with_terminals(|m| m.keys().next().copied()) {
         return Ok(id);
     }
+    // 防止前端快速切换标签触发并发创建多个孤立 PTY 会话
+    struct CreatingGuard;
+    impl Drop for CreatingGuard {
+        fn drop(&mut self) {
+            TERM_CREATING.store(false, Ordering::Release);
+        }
+    }
+    if TERM_CREATING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if let Some(id) = with_terminals(|m| m.keys().next().copied()) {
+                return Ok(id);
+            }
+            if !TERM_CREATING.load(Ordering::Acquire) {
+                break;
+            }
+        }
+    }
+    let _creating = CreatingGuard;
+    if let Some(id) = with_terminals(|m| m.keys().next().copied()) {
+        return Ok(id);
+    }
+
     let root = {
         let guard = state.vault.lock().map_err(|e| e.to_string())?;
         guard
@@ -101,14 +128,11 @@ pub async fn terminal_create(
                 Err(_) => break,
             }
         }
-        // EOF：取退出码并广播
-        let code = with_terminals(|m| {
-            m.get_mut(&id)
-                .and_then(|h| h.child.wait().ok().map(|s| s.exit_code() as i32))
-        });
-        with_terminals(|m| {
-            m.remove(&id);
-        });
+        // EOF：先从全局表移出句柄再在锁外 wait()，杜绝持锁阻塞导致 terminal_kill / 退出清理死锁
+        let mut removed = with_terminals(|m| m.remove(&id));
+        let code = removed
+            .as_mut()
+            .and_then(|h| h.child.wait().ok().map(|s| s.exit_code() as i32));
         let _ = app2.emit("terminal-exit", TermExit { id, code });
     });
     Ok(id)
@@ -145,15 +169,13 @@ pub fn terminal_resize(id: u32, cols: u16, rows: u16) -> Result<(), String> {
     })
 }
 
-/// 终止会话
+/// 终止会话（锁内仅移出句柄，kill 在锁外执行）
 #[tauri::command]
 pub fn terminal_kill(id: u32) -> Result<(), String> {
-    with_terminals(|m| {
-        if let Some(h) = m.get_mut(&id) {
-            let _ = h.child.kill();
-        }
-        m.remove(&id);
-    });
+    let mut removed = with_terminals(|m| m.remove(&id));
+    if let Some(h) = removed.as_mut() {
+        let _ = h.child.kill();
+    }
     Ok(())
 }
 
@@ -165,10 +187,8 @@ pub fn terminal_alive() -> bool {
 
 /// 退出清理：终止全部终端会话（幂等；未启动或已清空时安全返回，退出清理钩子调用）
 pub fn kill_session() {
-    with_terminals(|m| {
-        for (_id, h) in m.iter_mut() {
-            let _ = h.child.kill();
-        }
-        m.clear();
-    });
+    let handles: Vec<TermHandle> = with_terminals(|m| m.drain().map(|(_, h)| h).collect());
+    for mut h in handles {
+        let _ = h.child.kill();
+    }
 }

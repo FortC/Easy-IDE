@@ -85,7 +85,7 @@
 
 <script setup lang="ts">
 import { useRecipeStore } from "../../stores/recipe";
-import { t } from "../../i18n";
+import { locale, t } from "../../i18n";
 
 const recipe = useRecipeStore();
 
@@ -100,7 +100,8 @@ const ACTION_LABELS: Record<string, [string, string]> = {
 
 function actionLabel(action: string): string {
   const pair = ACTION_LABELS[action];
-  return pair ? pair[0] : action;
+  if (!pair) return action;
+  return locale.value === "en" ? pair[1] : pair[0];
 }
 
 function onPick(e: Event) {
@@ -113,6 +114,7 @@ function onPick(e: Event) {
 .rec-card {
   width: 520px;
   max-width: calc(100vw - 48px);
+  padding: 16px 18px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -158,7 +160,7 @@ function onPick(e: Event) {
   background: var(--background-primary);
   color: var(--text-normal);
   font-size: var(--font-ui-size);
-  font-family: var(--font-monospace);
+  font-family: var(--font-mono);
 }
 .rec-cmd {
   resize: vertical;
@@ -170,7 +172,7 @@ function onPick(e: Event) {
   background: var(--background-primary);
   border: 1px solid var(--background-modifier-border);
   color: var(--text-normal);
-  font-family: var(--font-monospace);
+  font-family: var(--font-mono);
   font-size: var(--font-ui-size);
   white-space: pre-wrap;
   word-break: break-all;
@@ -187,7 +189,7 @@ function onPick(e: Event) {
   border: 1px solid var(--background-modifier-border);
   color: var(--text-muted);
   font-size: 11px;
-  font-family: var(--font-monospace);
+  font-family: var(--font-mono);
 }
 .rec-no-file {
   color: var(--text-muted);

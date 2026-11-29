@@ -1,51 +1,109 @@
 <template>
   <div class="ft-children" role="group">
-    <div v-for="entry in children" :key="entry.path" class="ft-item">
-      <!-- 目录 -->
-      <div
-        v-if="entry.is_dir"
-        class="emd-tree-item ft-row"
-        role="treeitem"
-        :aria-expanded="vault.expanded[entry.path]"
-        :class="{ 'is-dir': true, 'is-build': isBuildDir(entry) }"
-        :style="{ paddingLeft: 6 + depth * 14 + 'px' }"
-        @click="vault.toggleExpand(entry.path)"
-        @contextmenu.prevent="emitMenu($event, entry)"
-      >
-        <Icon
-          :name="vault.expanded[entry.path] ? 'chevron-down' : 'chevron-right'"
-          :size="12"
+    <div v-for="item in displayItems" :key="item.key" class="ft-item">
+      <!-- 目录（支持仿 IDEA 紧凑合并单子目录链，如 src/main/java） -->
+      <template v-if="item.isDir">
+        <div
+          class="emd-tree-item ft-row is-dir"
+          role="treeitem"
+          :data-tree-path="item.leaf.path"
+          :data-tree-chain="item.chain.join('|')"
+          :aria-expanded="!!vault.expanded[item.leaf.path]"
+          :aria-selected="!!vault.multiSelected[item.leaf.path]"
+          :class="{
+            'is-build': item.isBuild,
+            'is-focused': item.chain.includes(vault.focusedTreePath) && editor.activePath !== vault.focusedTreePath,
+            'is-located': item.chain.includes(vault.flashTreePath),
+            'is-multi-selected': !!vault.multiSelected[item.leaf.path],
+            ['vcs-dir-' + vcsClass(vault.vcsDirStatus[item.leaf.path])]: !!vault.vcsDirStatus[item.leaf.path],
+          }"
+          :style="{ paddingLeft: 6 + depth * 14 + 'px' }"
+          :title="dirTitle(item.leaf.path)"
+          draggable="true"
+          @dragstart="onDragStart($event, item.leaf)"
+          @click="onDirClick(item, $event)"
+          @contextmenu.prevent="emitMenu($event, item.leaf)"
+        >
+          <Icon
+            :name="vault.expanded[item.leaf.path] ? 'chevron-down' : 'chevron-right'"
+            :size="12"
+          />
+          <span class="ft-name">
+            <template v-if="item.segments.length > 1">
+              <template v-for="(seg, idx) in item.segments" :key="idx">
+                <span v-if="idx > 0" class="ft-compact-sep">/</span><span>{{ seg }}</span>
+              </template>
+            </template>
+            <template v-else>{{ item.label }}</template>
+          </span>
+          <span
+            v-if="vault.vcsDirStatus[item.leaf.path] && !vault.multiSelected[item.leaf.path]"
+            class="ft-dir-dot"
+            :class="'is-' + vcsClass(vault.vcsDirStatus[item.leaf.path])"
+            :title="'含未提交变更（' + vcsLabel(vault.vcsDirStatus[item.leaf.path]) + '）'"
+          />
+          <span v-if="vault.multiSelected[item.leaf.path]" class="ft-check-badge">
+            <Icon name="check" :size="12" />
+          </span>
+        </div>
+        <FileTree
+          v-if="vault.expanded[item.leaf.path]"
+          :dir="item.leaf.path"
+          :depth="depth + 1"
+          @menu="(e: unknown, entry: FsEntry) => emitMenu(e as MouseEvent, entry)"
+          @open="(p: string) => emit('open', p)"
         />
-        <span class="ft-name">{{ entry.name }}</span>
-      </div>
+      </template>
+
       <!-- 文件 -->
       <div
         v-else
         class="emd-tree-item ft-row"
         role="treeitem"
-        :aria-selected="isActive(entry)"
+        :data-tree-path="item.entry.path"
+        :aria-selected="isActive(item.entry) || !!vault.multiSelected[item.entry.path]"
         :class="{
-          'is-active': isActive(entry),
-          'is-multi-selected': multiSelected.has(entry.path),
-          'git-m': vault.vcsFiles[entry.path] === 'M',
-          'git-a': ['A', '?'].includes(vault.vcsFiles[entry.path] ?? ''),
-          'git-d': vault.vcsFiles[entry.path] === 'D',
+          'is-active': isActive(item.entry),
+          'is-located': vault.flashTreePath === item.entry.path,
+          'is-multi-selected': !!vault.multiSelected[item.entry.path],
+          ['vcs-' + vcsClass(vault.vcsFiles[item.entry.path])]: !!vault.vcsFiles[item.entry.path],
         }"
         :style="{ paddingLeft: 6 + depth * 14 + 'px' }"
-        @click="openEntry(entry, $event)"
-        @contextmenu.prevent="emitMenu($event, entry)"
+        :title="fileTitle(item.entry.path)"
+        draggable="true"
+        @dragstart="onDragStart($event, item.entry)"
+        @click="openEntry(item.entry, $event)"
+        @contextmenu.prevent="emitMenu($event, item.entry)"
       >
-        <Icon :name="iconFor(entry)" :size="14" class="ft-fileicon" />
-        <span class="ft-name">{{ entry.name }}</span>
-        <span v-if="multiSelected.has(entry.path)" class="ft-check-badge"><Icon name="check" :size="12" /></span>
+        <Icon :name="iconFor(item.entry)" :size="14" class="ft-fileicon" />
+        <span class="ft-name">{{ item.entry.name }}</span>
+        <span
+          v-if="vault.vcsFiles[item.entry.path] && !vault.multiSelected[item.entry.path]"
+          class="ft-vcs-tag"
+          :class="'is-' + vcsClass(vault.vcsFiles[item.entry.path])"
+        >
+          {{ vcsShort(vault.vcsFiles[item.entry.path]) }}
+        </span>
+        <span v-if="vault.multiSelected[item.entry.path]" class="ft-check-badge">
+          <Icon name="check" :size="12" />
+        </span>
       </div>
-      <FileTree
-        v-if="entry.is_dir && vault.expanded[entry.path]"
-        :dir="entry.path"
-        :depth="depth + 1"
-        @menu="(e: unknown, entry: FsEntry) => emitMenu(e as MouseEvent, entry)"
-        @open="(p: string) => emit('open', p)"
-      />
+    </div>
+
+    <!-- 已删除文件（磁盘已不存在但 VCS 记录为 D/!，按 IDEA 风格以删除线 + D 徽标直观显示） -->
+    <div
+      v-for="del in deletedItems"
+      :key="'del:' + del.path"
+      class="emd-tree-item ft-row vcs-d"
+      role="treeitem"
+      :data-tree-path="del.path"
+      :style="{ paddingLeft: 6 + depth * 14 + 'px' }"
+      :title="`${del.path}（已删除，右键可还原）`"
+      @contextmenu.prevent="emitDeletedMenu($event, del)"
+    >
+      <Icon :name="iconForFile(del.name)" :size="14" class="ft-fileicon" />
+      <span class="ft-name">{{ del.name }}</span>
+      <span class="ft-vcs-tag is-d">D</span>
     </div>
 
     <!-- 展开后无内容/加载失败时给出提示，避免「箭头翻了但什么都没有」被误认为展不开 -->
@@ -58,7 +116,7 @@
       {{ t("fe.loadFail") }}
     </div>
     <div
-      v-else-if="loadState === 'ok' && children.length === 0"
+      v-else-if="loadState === 'ok' && displayItems.length === 0"
       class="ft-hint"
       :style="{ paddingLeft: 6 + depth * 14 + 'px' }"
     >
@@ -68,7 +126,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import Icon from "../common/Icon.vue";
 import { useVaultStore } from "../../stores/vault";
 import { useUiStore } from "../../stores/ui";
@@ -89,94 +147,221 @@ const emit = defineEmits<{
 const vault = useVaultStore();
 const ui = useUiStore();
 const editor = useEditorStore();
-const children = ref<FsEntry[]>([]);
-const multiSelected = ref(new Set<string>());
-/** 加载状态：loading/ok/error —— 空目录与加载失败都要有可见反馈 */
+const settingsStore = useSettingsStore();
 const loadState = ref<"loading" | "ok" | "error">("loading");
 
-// 响应父组件的多选集合变化（通过事件同步；组件销毁时移除，防监听器泄漏）
-const onMultiSelect = (e: Event) => {
-  multiSelected.value = (e as CustomEvent<Set<string>>).detail;
-};
-window.addEventListener("emd-multi-select-changed", onMultiSelect);
-onUnmounted(() => window.removeEventListener("emd-multi-select-changed", onMultiSelect));
+type DisplayItem =
+  | {
+      key: string;
+      isDir: true;
+      leaf: FsEntry;
+      label: string;
+      segments: string[];
+      chain: string[];
+      isBuild: boolean;
+    }
+  | {
+      key: string;
+      isDir: false;
+      entry: FsEntry;
+    };
+
+function visibleChildrenOf(dir: string): FsEntry[] {
+  const raw = vault.dirCache[dir];
+  if (!raw) return [];
+  const settings = settingsStore.data;
+  if (dir === "") {
+    const jotDir = (settings.jot_dir || "jots").replace(/^\/+|\/+$/g, "");
+    const dailyDir = (settings.daily_dir || "daily").replace(/^\/+|\/+$/g, "");
+    return raw.filter(
+      (e) => e.name !== jotDir && e.name !== dailyDir && e.name !== ".easyide" && e.kind !== "graph",
+    );
+  }
+  return raw.filter((e) => e.kind !== "graph");
+}
+
+const displayItems = computed<DisplayItem[]>(() => {
+  const list = visibleChildrenOf(props.dir);
+  const compact = vault.compactDirs;
+  const out: DisplayItem[] = [];
+  for (const e of list) {
+    if (!e.is_dir) {
+      out.push({ key: e.path, isDir: false, entry: e });
+      continue;
+    }
+    const isBuild = BUILD_DIRS.has(e.name);
+    if (!compact || isBuild) {
+      out.push({
+        key: e.path,
+        isDir: true,
+        leaf: e,
+        label: e.name,
+        segments: [e.name],
+        chain: [e.path],
+        isBuild,
+      });
+      continue;
+    }
+    // 仿 IDEA Compact Middle Packages：沿唯一子目录链向内折叠展示
+    let cur = e;
+    const segments = [e.name];
+    const chain = [e.path];
+    while (segments.length < 8) {
+      const sub = vault.dirCache[cur.path];
+      if (!sub) break;
+      const vis = sub.filter((x) => x.kind !== "graph");
+      if (vis.length === 1 && vis[0].is_dir && !BUILD_DIRS.has(vis[0].name)) {
+        cur = vis[0];
+        segments.push(cur.name);
+        chain.push(cur.path);
+      } else {
+        break;
+      }
+    }
+    out.push({
+      key: e.path,
+      isDir: true,
+      leaf: cur,
+      label: segments.join("/"),
+      segments,
+      chain,
+      isBuild: false,
+    });
+  }
+  return out;
+});
+
+onMounted(() => {
+  void load();
+});
 
 async function load() {
+  if (vault.dirCache[props.dir]) {
+    loadState.value = "ok";
+    return;
+  }
   loadState.value = "loading";
   try {
-    let list = await vault.loadDir(props.dir);
-    const settings = useSettingsStore().data;
-    // 代码树：隐藏应用私有目录与笔记专用目录（V3-D6：日记/小计目录分开设定）
-    if (props.dir === "") {
-      const jotDir = (settings.jot_dir || "jots").replace(/^\/+$|\/+$/g, "");
-      const dailyDir = (settings.daily_dir || "daily").replace(/^\/+$|\/+$/g, "");
-      list = list.filter((e) => e.name !== jotDir && e.name !== dailyDir && e.name !== ".easyide");
-    }
-    list = list.filter((e) => e.kind !== "graph");
-    children.value = list;
+    await vault.loadDir(props.dir);
     loadState.value = "ok";
   } catch {
     loadState.value = "error";
   }
 }
 
-onMounted(load);
-
 function iconFor(e: FsEntry): string {
   return iconForFile(e.name);
-}
-
-function isBuildDir(e: FsEntry): boolean {
-  return e.is_dir && BUILD_DIRS.has(e.name);
 }
 
 function isActive(e: FsEntry): boolean {
   return e.path === editor.activePath && ui.view === "editor";
 }
 
-function openEntry(e: FsEntry, ev?: MouseEvent) {
-  // Ctrl+点击 = 多选/取消多选
+function onDirClick(item: { leaf: FsEntry; chain: string[] }, ev?: MouseEvent) {
   if (ev?.ctrlKey || ev?.metaKey) {
-    const s = new Set(multiSelected.value);
-    if (s.has(e.path)) s.delete(e.path);
-    else s.add(e.path);
-    multiSelected.value = s;
-    window.dispatchEvent(new CustomEvent("emd-multi-select-changed", { detail: s }));
+    vault.toggleMultiSelect(item.leaf.path);
     return;
   }
-  // 普通点击：清除多选
-  if (multiSelected.value.size > 0) {
-    multiSelected.value = new Set();
-    window.dispatchEvent(new CustomEvent("emd-multi-select-changed", { detail: new Set() }));
+  vault.clearMultiSelect();
+  vault.focusedTreePath = item.leaf.path;
+  vault.toggleChainExpand(item.chain);
+}
+
+function openEntry(e: FsEntry, ev?: MouseEvent) {
+  if (ev?.ctrlKey || ev?.metaKey) {
+    vault.toggleMultiSelect(e.path);
+    return;
   }
+  vault.clearMultiSelect();
+  vault.focusedTreePath = e.path;
   if (e.kind === "md") {
-    if (editor.isDirty) editor.save();
+    if (editor.isDirty) void editor.save();
     emit("open", e.path);
     ui.view = "editor";
   } else if (e.kind === "canvas") {
-    if (editor.isDirty) editor.save();
+    if (editor.isDirty) void editor.save();
     ui.canvasPath = e.path;
     ui.view = "canvas";
   } else if (e.kind === "graph") {
-    if (editor.isDirty) editor.save();
+    if (editor.isDirty) void editor.save();
     ui.graphPath = e.path;
     ui.view = "graph";
   } else if (e.kind === "image") {
-    // 图片走预览弹窗，不进文本编辑链路（V3 修复 B3）
     ui.imagePreview = e.path;
   } else if (e.kind === "other" && isTextEditable(e.path)) {
-    // 代码 / 配置等文本文件：进编辑器标签
-    if (editor.isDirty) editor.save();
+    if (editor.isDirty) void editor.save();
     emit("open", e.path);
     ui.view = "editor";
   }
 }
 
+const deletedItems = computed(() => vault.vcsDeletedByDir[props.dir] ?? []);
+
+function vcsClass(st?: string): string {
+  if (!st) return "";
+  if (st === "A") return "a";
+  if (st === "?") return "u";
+  if (st === "D") return "d";
+  if (st === "C") return "c";
+  return "m";
+}
+
+function vcsShort(st?: string): string {
+  if (!st) return "";
+  return st === "?" ? "U" : st;
+}
+
+function vcsLabel(st?: string): string {
+  if (st === "A") return "新增";
+  if (st === "?") return "未纳入版本控制";
+  if (st === "D") return "已删除";
+  if (st === "C") return "冲突";
+  if (st === "R") return "重命名";
+  return "已修改";
+}
+
+function fileTitle(path: string): string {
+  const st = vault.vcsFiles[path];
+  return st ? `${path} [${vcsLabel(st)}]` : path;
+}
+
+function dirTitle(path: string): string {
+  const st = vault.vcsDirStatus[path];
+  return st ? `${path} [目录内含${vcsLabel(st)}文件]` : path;
+}
+
+function emitDeletedMenu(ev: MouseEvent, del: { name: string; path: string }) {
+  ev.stopPropagation();
+  emit("menu", ev, {
+    name: del.name,
+    path: del.path,
+    is_dir: false,
+    kind: "other",
+  });
+}
+
 function emitMenu(ev: MouseEvent, entry: FsEntry) {
-  // 必须止住冒泡：FileExplorer 根节点也挂了 contextmenu（用于空白处右键），
-  // 不拦截的话它会在之后把 entry 覆盖成 null，菜单只剩「新建/导入」三项
   ev.stopPropagation();
   emit("menu", ev, entry);
+}
+
+function onDragStart(ev: DragEvent, entry: FsEntry) {
+  const multi = vault.multiCount > 1 && vault.multiSelected[entry.path];
+  const payload = multi
+    ? Object.keys(vault.multiSelected).map((p) => ({
+        name: p.split("/").pop() || p,
+        path: p,
+        isDir: !!vault.dirCache[p],
+        kind: vault.dirCache[p] ? "dir" : p.toLowerCase().endsWith(".md") ? "note" : "code",
+      }))
+    : {
+        name: entry.name,
+        path: entry.path,
+        isDir: entry.is_dir,
+        kind: entry.is_dir ? "dir" : entry.kind === "md" ? "note" : "code",
+      };
+  ev.dataTransfer?.setData("application/x-easyide-path", JSON.stringify(payload));
+  if (ev.dataTransfer) ev.dataTransfer.effectAllowed = "copy";
 }
 </script>
 
@@ -186,7 +371,6 @@ function emitMenu(ev: MouseEvent, entry: FsEntry) {
   font-size: var(--font-ui-size);
   transition: background var(--anim-hover), transform var(--anim-press);
 }
-/* 按压反馈：基座 emd-tree-item 在 anim.css 的全局选择器里，但本组件是 scoped，必须自写 */
 .ft-row:active {
   transform: scale(0.98);
 }
@@ -195,15 +379,26 @@ function emitMenu(ev: MouseEvent, entry: FsEntry) {
     transform: none;
   }
 }
-/* 文件夹行底色：与文件行区分 */
 .ft-row.is-dir {
-  background: var(--background-modifier-hover);
   font-weight: 600;
+}
+.ft-row.is-focused {
+  background: var(--background-modifier-hover);
+  color: var(--text-accent);
+}
+.ft-row.is-located {
+  box-shadow: inset 0 0 0 1px var(--interactive-accent);
+  background: var(--interactive-accent-hover-alt);
+}
+.ft-compact-sep {
+  color: var(--text-faint);
+  margin: 0 1px;
+  font-weight: 400;
 }
 .ft-fileicon {
   color: var(--text-faint);
+  flex-shrink: 0;
 }
-/* 空目录 / 加载失败提示行 */
 .ft-hint {
   height: var(--list-item-height);
   display: flex;
@@ -223,22 +418,82 @@ function emitMenu(ev: MouseEvent, entry: FsEntry) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* 编译产物/依赖目录：置灰弱化 */
 .ft-row.is-build {
   opacity: 0.55;
 }
-/* Git 状态着色：修改橙 / 新增绿 / 删除划线 */
-.ft-row.git-m .ft-name {
-  color: #e5a03c;
+/* IDEA 风格文件状态着色（修改蓝 / 新增绿 / 未跟踪棕红 / 冲突红 / 删除灰） */
+.ft-row.vcs-m .ft-name,
+.ft-row.vcs-dir-m .ft-name {
+  color: var(--vcs-modified);
 }
-.ft-row.git-a .ft-name {
-  color: #4ec970;
+.ft-row.vcs-a .ft-name,
+.ft-row.vcs-dir-a .ft-name {
+  color: var(--vcs-added);
 }
-.ft-row.git-d .ft-name {
+.ft-row.vcs-u .ft-name,
+.ft-row.vcs-dir-u .ft-name {
+  color: var(--vcs-untracked);
+}
+.ft-row.vcs-c .ft-name,
+.ft-row.vcs-dir-c .ft-name {
+  color: var(--vcs-conflict);
+  font-weight: 600;
+}
+.ft-row.vcs-d .ft-name {
+  color: var(--vcs-deleted);
   text-decoration: line-through;
-  opacity: 0.6;
+  opacity: 0.78;
 }
-/* 多选高亮：紫色背景 + 左侧紫条 + 右侧圆形勾 */
+.ft-row.vcs-dir-d .ft-name {
+  color: var(--vcs-deleted);
+}
+.ft-vcs-tag {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+  line-height: 16px;
+}
+.ft-vcs-tag.is-m {
+  color: var(--vcs-modified);
+}
+.ft-vcs-tag.is-a {
+  color: var(--vcs-added);
+}
+.ft-vcs-tag.is-u {
+  color: var(--vcs-untracked);
+}
+.ft-vcs-tag.is-d {
+  color: var(--vcs-deleted);
+}
+.ft-vcs-tag.is-c {
+  color: var(--vcs-conflict);
+}
+.ft-dir-dot {
+  margin-left: auto;
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.ft-dir-dot.is-m {
+  background: var(--vcs-modified);
+}
+.ft-dir-dot.is-a {
+  background: var(--vcs-added);
+}
+.ft-dir-dot.is-u {
+  background: var(--vcs-untracked);
+}
+.ft-dir-dot.is-d {
+  background: var(--vcs-deleted);
+}
+.ft-dir-dot.is-c {
+  background: var(--vcs-conflict);
+}
 .ft-row.is-multi-selected {
   background: var(--interactive-accent-hover-alt) !important;
   border-left: 3px solid var(--interactive-accent);
