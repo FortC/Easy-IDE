@@ -14,6 +14,7 @@ mod recipe;
 mod skills;
 mod toolchain;
 mod tray;
+mod updater;
 mod index;
 mod local_llm;
 mod mcp;
@@ -40,6 +41,8 @@ pub fn run() {
             serve_asset(ctx.app_handle(), &request.uri().to_string())
         })
         .setup(move |app| {
+            // 若上次灰度自更新中途异常中断，启动时自动按 .update-journal.json 恢复原文件
+            updater::recover_interrupted_update();
             // PF7：把 Rust 启动时刻注入前端（相对 epoch 毫秒），
             // 前端 main.ts 读取 __easyideTauriStart 计算 tauri_to_mount 段
             if let Some(w) = app.get_webview_window("main") {
@@ -217,6 +220,10 @@ pub fn run() {
             commands::terminal::terminal_resize,
             commands::terminal::terminal_kill,
             commands::terminal::terminal_alive,
+            updater::updater_info,
+            updater::updater_check,
+            updater::updater_download,
+            updater::updater_apply_and_restart,
         ])
         .build(tauri::generate_context!())
         .expect("EasyIDE 启动失败")

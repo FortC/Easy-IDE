@@ -114,10 +114,20 @@ pub struct AppSettings {
     /// 人工编写代码时是否启用 AI 行内代码预测（Ghost Text，默认开启）
     #[serde(default = "default_true")]
     pub ai_code_predict: bool,
+    /// 应用发布平台灰度更新通道（"stable" | "beta"，默认 "stable"）
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    /// 启动后静默自动检查灰度更新（默认开启）
+    #[serde(default = "default_true")]
+    pub update_auto_check: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_update_channel() -> String {
+    "stable".into()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -242,6 +252,8 @@ impl Default for AppSettings {
             ai_custom_clis: vec![],
             ai_cli_templates: HashMap::new(),
             ai_code_predict: true,
+            update_channel: "stable".into(),
+            update_auto_check: true,
         }
     }
 }

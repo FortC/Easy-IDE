@@ -8,8 +8,20 @@ import { useUiStore } from "../stores/ui";
 import { useVaultStore } from "../stores/vault";
 import { t } from "../i18n";
 
+let autoUpdateScheduled = false;
+
+function scheduleAutoUpdateCheck() {
+  if (autoUpdateScheduled) return;
+  autoUpdateScheduled = true;
+  // 冷启动 4.5 秒后再静默检查，确保完全不抢占首屏与工作区索引资源
+  setTimeout(() => {
+    void import("./updater").then((m) => m.checkUpdatesSilently());
+  }, 4500);
+}
+
 /** 应用启用的 CSS 片段（配置目录 snippets/*.css → 注入 <style>） */
 export async function applyCssSnippets(): Promise<void> {
+  scheduleAutoUpdateCheck();
   const settings = useSettingsStore();
   document.querySelectorAll("style[data-emd-snippet]").forEach((n) => n.remove());
   try {

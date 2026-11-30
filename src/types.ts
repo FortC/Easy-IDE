@@ -149,6 +149,10 @@ export interface AppSettings {
   ai_cli_templates: Record<string, string>;
   /** 人工改代码时是否启用 AI 行内代码预测（默认开启） */
   ai_code_predict: boolean;
+  /** 应用发布平台灰度更新通道（stable | beta） */
+  update_channel?: string;
+  /** 启动后静默自动检查灰度更新 */
+  update_auto_check?: boolean;
 }
 
 export interface AiProfile {
