@@ -30,7 +30,7 @@ pub fn is_excluded_dir(name: &str) -> bool {
 }
 
 /// 参与文件清单/全文搜索的文本扩展名（含 md；点开头的配置文件按文件名识别）
-fn is_text_file(name: &str) -> bool {
+pub(crate) fn is_text_file(name: &str) -> bool {
     let lower = name.to_lowercase();
     if let Some(stripped) = lower.strip_prefix('.') {
         // .gitignore / .env / .editorconfig 等：文件名本身以点开头
@@ -70,6 +70,57 @@ pub struct CodeIndexEngine {
     pub files: BTreeMap<String, CodeFileEntry>,
     /// 代码文件符号：rel path -> 符号集合
     pub symbols: BTreeMap<String, FileSymbols>,
+}
+
+/// 锁外预解析结果：watcher 在锁外完成磁盘读与符号提取，仅以微秒级持锁写回内存表
+pub enum PreparedCodeUpdate {
+    Remove,
+    Unchanged,
+    Upsert {
+        entry: CodeFileEntry,
+        symbols: Option<FileSymbols>,
+    },
+}
+
+/// 锁外准备单个代码文件的更新数据（避免在持有全局 VaultContext 锁时做磁盘 IO 与正则解析）
+pub fn prepare_file_update(
+    root: &Path,
+    rel: &str,
+    prev: Option<(u64, u64)>,
+) -> PreparedCodeUpdate {
+    let full = root.join(rel);
+    if !full.exists() {
+        return PreparedCodeUpdate::Remove;
+    }
+    let name = full
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| rel.to_string());
+    if !is_text_file(&name) {
+        return PreparedCodeUpdate::Unchanged;
+    }
+    let Ok(meta) = std::fs::metadata(&full) else {
+        return PreparedCodeUpdate::Remove;
+    };
+    let mtime = mtime_of(&meta);
+    let size = meta.len();
+    if prev == Some((mtime, size)) {
+        return PreparedCodeUpdate::Unchanged;
+    }
+    let symbols = if extract::lang_of(rel).is_some() && size <= MAX_SYMBOL_FILE_SIZE {
+        std::fs::read_to_string(&full).ok().map(|text| FileSymbols {
+            path: rel.to_string(),
+            mtime,
+            size,
+            symbols: extract::extract(rel, &text),
+        })
+    } else {
+        None
+    };
+    PreparedCodeUpdate::Upsert {
+        entry: CodeFileEntry { name, mtime, size },
+        symbols,
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -168,35 +219,31 @@ impl CodeIndexEngine {
         }
     }
 
+    /// 将锁外预解析结果写回内存索引；返回是否产生了实质变更
+    pub fn apply_prepared_update(&mut self, rel: &str, update: PreparedCodeUpdate) -> bool {
+        match update {
+            PreparedCodeUpdate::Remove => {
+                self.files.remove(rel).is_some() | self.symbols.remove(rel).is_some()
+            }
+            PreparedCodeUpdate::Unchanged => false,
+            PreparedCodeUpdate::Upsert { entry, symbols } => {
+                self.files.insert(rel.to_string(), entry);
+                if let Some(fs) = symbols {
+                    self.symbols.insert(rel.to_string(), fs);
+                } else {
+                    self.symbols.remove(rel);
+                }
+                true
+            }
+        }
+    }
+
     /// 单文件更新（监听器触发）：返回是否有变化
+    #[allow(dead_code)]
     pub fn update_file(&mut self, root: &Path, rel: &str) -> bool {
-        let full = root.join(rel);
-        if !full.exists() {
-            let had = self.files.remove(rel).is_some() | self.symbols.remove(rel).is_some();
-            return had;
-        }
-        let name = full
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if !is_text_file(&name) {
-            return false;
-        }
-        let meta = std::fs::metadata(&full).ok();
-        let (mtime, size) = meta
-            .as_ref()
-            .map(|m| (mtime_of(m), m.len()))
-            .unwrap_or((0, 0));
-        let unchanged = self
-            .files
-            .get(rel)
-            .map(|f| f.mtime == mtime && f.size == size)
-            .unwrap_or(false);
-        if unchanged {
-            return false;
-        }
-        self.upsert_file(rel, &full, meta);
-        true
+        let prev = self.files.get(rel).map(|f| (f.mtime, f.size));
+        let prep = prepare_file_update(root, rel, prev);
+        self.apply_prepared_update(rel, prep)
     }
 
     /// 该路径是否归代码索引管（watcher 分流用）

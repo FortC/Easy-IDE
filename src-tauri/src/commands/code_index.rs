@@ -9,7 +9,7 @@ fn with_engine<T>(
     state: &State<'_, AppState>,
     f: impl FnOnce(&CodeIndexEngine) -> Result<T, String>,
 ) -> Result<T, String> {
-    let guard = state.vault.lock().map_err(|e| e.to_string())?;
+    let guard = state.lock_vault();
     match guard.as_ref() {
         Some(vc) => f(&vc.code_engine),
         None => Err("尚未打开工作区".into()),
@@ -61,7 +61,7 @@ pub async fn code_text_search(
     }
     // 候选集在锁内取，搜索在锁外跑（锁不跨 await 持有）
     let (root, candidates) = {
-        let guard = state.vault.lock().map_err(|e| e.to_string())?;
+        let guard = state.lock_vault();
         match guard.as_ref() {
             Some(vc) => (vc.root.clone(), vc.code_engine.search_candidates()),
             None => return Err("尚未打开工作区".into()),

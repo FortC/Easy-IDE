@@ -40,14 +40,8 @@ pub fn load_state(root: &Path) -> DocsState {
 
 pub fn save_state(root: &Path, state: &DocsState) {
     let path = state_path(root);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(json) = serde_json::to_string_pretty(state) {
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        crate::config::atomic_write(&path, json.as_bytes());
     }
 }
 

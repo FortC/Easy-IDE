@@ -120,6 +120,9 @@ pub struct AppSettings {
     /// 启动后静默自动检查灰度更新（默认开启）
     #[serde(default = "default_true")]
     pub update_auto_check: bool,
+    /// 本地自动化桥接服务（127.0.0.1 随机端口 + 令牌鉴权，供 easyide-cli 与外部 Agent 接入）
+    #[serde(default = "default_true")]
+    pub automation_bridge_enabled: bool,
 }
 
 fn default_true() -> bool {
@@ -254,6 +257,7 @@ impl Default for AppSettings {
             ai_code_predict: true,
             update_channel: "stable".into(),
             update_auto_check: true,
+            automation_bridge_enabled: true,
         }
     }
 }
@@ -280,11 +284,38 @@ pub struct VaultEntry {
 
 // ---------------- 读写 ----------------
 
+pub const APP_IDENTIFIER: &str = "com.easyide.app";
+
+/// 脱离 Tauri 运行时解析与桌面端一致的配置目录（供 easyide-cli 与桌面端共享配置、缓存与实例注册表）
+pub fn config_dir_standalone() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|h| PathBuf::from(h).join("AppData").join("Roaming"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library").join("Application Support"))
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(std::env::temp_dir);
+
+    let dir = base.join(APP_IDENTIFIER);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn config_dir(app: &AppHandle) -> PathBuf {
     let dir = app
         .path()
         .app_config_dir()
-        .expect("无法获取配置目录");
+        .unwrap_or_else(|_| config_dir_standalone());
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -302,24 +333,71 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &std::path::Path, default: T) -
     }
 }
 
-/// 多进程安全原子写入：按 PID 生成独立临时文件再覆盖重命名，并在 Windows 并发读锁时短暂重试
-pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) {
+static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 构造同目录唯一临时路径（PID + 原子序号，避免同进程多线程并发写同路径互相撞文件）
+fn unique_tmp_path(path: &std::path::Path) -> PathBuf {
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into());
+    let tmp_name = format!(".{}.easyide-tmp.{}.{}", file_name, std::process::id(), seq);
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+/// 可返回错误的多进程/多线程安全原子写入：
+/// - 符号链接直接原位写入，避免破坏链接目标；
+/// - 常规文件先写同目录唯一临时文件再重命名覆盖，Windows 并发读锁时短暂重试；
+/// - 若重命名仍被占用（如杀毒扫描），回退直写兜底，绝不静默丢数据。
+pub fn atomic_write_checked(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{}", e))?;
+        }
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_err() {
-        return;
+    if path
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return std::fs::write(path, bytes).map_err(|e| format!("写入失败：{}", e));
     }
+    let tmp = unique_tmp_path(path);
+    std::fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败：{}", e))?;
+    let mut last_err = None;
     for attempt in 0..5 {
-        if std::fs::rename(&tmp, path).is_ok() {
-            return;
-        }
-        if attempt < 4 {
-            std::thread::sleep(std::time::Duration::from_millis(15));
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
         }
     }
+    // Windows 下目标文件偶发被杀毒/索引器短时读锁，回退直接写入避免静默丢稿
+    let fallback = std::fs::write(path, bytes);
     let _ = std::fs::remove_file(&tmp);
+    match fallback {
+        Ok(()) => Ok(()),
+        Err(e) => Err(format!(
+            "写入失败：{}（原子替换失败：{}）",
+            e,
+            last_err.map(|x| x.to_string()).unwrap_or_default()
+        )),
+    }
+}
+
+/// 多进程安全原子写入（配置与缓存用，失败仅记 stderr 日志不崩溃）
+pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) {
+    if let Err(e) = atomic_write_checked(path, bytes) {
+        eprintln!("[config] 写入 {} 失败：{}", path.display(), e);
+    }
 }
 
 fn write_json<T: Serialize + ?Sized>(path: &std::path::Path, value: &T) {
@@ -330,16 +408,32 @@ fn write_json<T: Serialize + ?Sized>(path: &std::path::Path, value: &T) {
     }
 }
 
+pub fn load_settings_from_dir(dir: &std::path::Path) -> AppSettings {
+    read_json(&dir.join("settings.json"), AppSettings::default())
+}
+
+pub fn load_settings_standalone() -> AppSettings {
+    load_settings_from_dir(&config_dir_standalone())
+}
+
 pub fn load_settings(app: &AppHandle) -> AppSettings {
-    read_json(&config_dir(app).join("settings.json"), AppSettings::default())
+    load_settings_from_dir(&config_dir(app))
 }
 
 pub fn save_settings(app: &AppHandle, settings: &AppSettings) {
     write_json(&config_dir(app).join("settings.json"), settings);
 }
 
+pub fn load_vaults_from_dir(dir: &std::path::Path) -> Vec<VaultEntry> {
+    read_json(&dir.join("vaults.json"), Vec::new())
+}
+
+pub fn load_vaults_standalone() -> Vec<VaultEntry> {
+    load_vaults_from_dir(&config_dir_standalone())
+}
+
 pub fn load_vaults(app: &AppHandle) -> Vec<VaultEntry> {
-    read_json(&config_dir(app).join("vaults.json"), Vec::new())
+    load_vaults_from_dir(&config_dir(app))
 }
 
 pub fn save_vaults(app: &AppHandle, vaults: &[VaultEntry]) {
@@ -407,5 +501,40 @@ mod tests {
         assert_eq!(s.maven_repo_local, "");
         assert_eq!(s.jvm_xms, "");
         assert_eq!(s.jvm_xmx, "");
+        assert!(s.automation_bridge_enabled);
+    }
+
+    #[test]
+    fn atomic_write_concurrent_threads_leave_no_tmp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "easyide-atomic-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.json");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = target.clone();
+                std::thread::spawn(move || {
+                    for j in 0..10 {
+                        let body = format!(r#"{{"thread":{},"iter":{}}}"#, i, j);
+                        atomic_write_checked(&p, body.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_text = std::fs::read_to_string(&target).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&final_text).unwrap();
+        assert!(parsed.get("thread").is_some());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".easyide-tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {:?}", leftovers);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

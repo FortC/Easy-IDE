@@ -214,12 +214,21 @@ fn remap(scope: &RepoScope, files: Vec<FileStatus>) -> Vec<FileStatus> {
 
 /// 工作区状态（kind 为空自动探测；无仓库返回 is_repo=false）
 pub fn status(app: &AppHandle, root: &Path, kind: Option<VcsKind>) -> VcsStatus {
+    status_opt(Some(app), root, kind)
+}
+
+/// 脱离 Tauri AppHandle 的工作区状态探测（供 easyide-cli 复用）
+pub fn status_standalone(root: &Path, kind: Option<VcsKind>) -> VcsStatus {
+    status_opt(None, root, kind)
+}
+
+fn status_opt(app: Option<&AppHandle>, root: &Path, kind: Option<VcsKind>) -> VcsStatus {
     let Some(r) = resolve_repo(root, kind) else {
         return not_repo("none");
     };
     let st = match r.kind {
-        VcsKind::Git => git::status(app, &r.dir),
-        VcsKind::Svn => svn::status(app, &r.dir),
+        VcsKind::Git => git::status_opt(app, &r.dir),
+        VcsKind::Svn => svn::status_opt(app, &r.dir),
         VcsKind::None => not_repo("none"),
     };
     let (repo_root, nested) = match &r.scope {
@@ -247,14 +256,32 @@ pub fn diff_file(
     kind: Option<VcsKind>,
     path: &str,
 ) -> Result<String, String> {
+    diff_file_opt(Some(app), root, kind, path)
+}
+
+/// 脱离 AppHandle 的单文件 unified diff（供 easyide-cli 复用）
+pub fn diff_file_standalone(
+    root: &Path,
+    kind: Option<VcsKind>,
+    path: &str,
+) -> Result<String, String> {
+    diff_file_opt(None, root, kind, path)
+}
+
+fn diff_file_opt(
+    app: Option<&AppHandle>,
+    root: &Path,
+    kind: Option<VcsKind>,
+    path: &str,
+) -> Result<String, String> {
     // 校验目标路径不越出工作区边界（防 git diff --no-index 读取工作区外任意文件或 svn 选项注入）
     let _ = crate::state::safe_join(root, path).map_err(|e| e.to_string())?;
     let r = resolve_repo(root, kind).ok_or("未检测到版本控制（.git / .svn）")?;
     // diff 的路径参数要相对**仓库根**，而调用方给的是工作区相对路径
     let rel = to_single_repo_rel(&r.scope, path)?;
     match r.kind {
-        VcsKind::Git => git::diff_file(app, &r.dir, &rel),
-        VcsKind::Svn => svn::diff_file(app, &r.dir, &rel),
+        VcsKind::Git => git::diff_file_opt(app, &r.dir, &rel),
+        VcsKind::Svn => svn::diff_file_opt(app, &r.dir, &rel),
         VcsKind::None => Err("未检测到版本控制（.git / .svn）".into()),
     }
 }
@@ -381,12 +408,30 @@ pub fn blame_file(
     kind: Option<VcsKind>,
     path: &str,
 ) -> Result<Vec<BlameLine>, String> {
+    blame_file_opt(Some(app), root, kind, path)
+}
+
+/// 脱离 AppHandle 的单文件 Blame（供 easyide-cli 复用）
+pub fn blame_file_standalone(
+    root: &Path,
+    kind: Option<VcsKind>,
+    path: &str,
+) -> Result<Vec<BlameLine>, String> {
+    blame_file_opt(None, root, kind, path)
+}
+
+fn blame_file_opt(
+    app: Option<&AppHandle>,
+    root: &Path,
+    kind: Option<VcsKind>,
+    path: &str,
+) -> Result<Vec<BlameLine>, String> {
     let _ = crate::state::safe_join(root, path).map_err(|e| e.to_string())?;
     let r = resolve_repo(root, kind).ok_or("未检测到版本控制（.git / .svn）")?;
     let rel = to_single_repo_rel(&r.scope, path)?;
     match r.kind {
-        VcsKind::Git => git::blame_file(app, &r.dir, &rel),
-        VcsKind::Svn => svn::blame_file(app, &r.dir, &rel),
+        VcsKind::Git => git::blame_file_opt(app, &r.dir, &rel),
+        VcsKind::Svn => svn::blame_file_opt(app, &r.dir, &rel),
         VcsKind::None => Err("未检测到版本控制（.git / .svn）".into()),
     }
 }
@@ -398,10 +443,28 @@ pub fn log(
     kind: Option<VcsKind>,
     limit: usize,
 ) -> Result<Vec<CommitInfo>, String> {
+    log_opt(Some(app), root, kind, limit)
+}
+
+/// 脱离 AppHandle 的提交历史（供 easyide-cli 复用）
+pub fn log_standalone(
+    root: &Path,
+    kind: Option<VcsKind>,
+    limit: usize,
+) -> Result<Vec<CommitInfo>, String> {
+    log_opt(None, root, kind, limit)
+}
+
+fn log_opt(
+    app: Option<&AppHandle>,
+    root: &Path,
+    kind: Option<VcsKind>,
+    limit: usize,
+) -> Result<Vec<CommitInfo>, String> {
     let r = resolve_repo(root, kind).ok_or("未检测到版本控制（.git / .svn）")?;
     match r.kind {
-        VcsKind::Git => Ok(git::log(app, &r.dir, limit)),
-        VcsKind::Svn => svn::log(app, &r.dir, limit),
+        VcsKind::Git => Ok(git::log_opt(app, &r.dir, limit)),
+        VcsKind::Svn => svn::log_opt(app, &r.dir, limit),
         VcsKind::None => Err("未检测到版本控制（.git / .svn）".into()),
     }
 }

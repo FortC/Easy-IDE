@@ -20,7 +20,7 @@ pub struct ContentHit {
 }
 
 fn with_engine<T>(state: &State<'_, AppState>, f: impl FnOnce(&crate::index::engine::IndexEngine, &PathBuf) -> Result<T, String>) -> Result<T, String> {
-    let guard = state.vault.lock().map_err(|e| e.to_string())?;
+    let guard = state.lock_vault();
     match guard.as_ref() {
         Some(vc) => f(&vc.engine, &vc.root),
         None => Err("尚未打开知识库".into()),
@@ -78,7 +78,7 @@ pub async fn search_content(
     }
     // 锁内取候选快照（路径+标题），锁外逐文件扫描（锁不跨 await 持有）
     let (root, notes) = {
-        let guard = state.vault.lock().map_err(|e| e.to_string())?;
+        let guard = state.lock_vault();
         match guard.as_ref() {
             Some(vc) => (
                 vc.root.clone(),

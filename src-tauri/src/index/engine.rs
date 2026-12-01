@@ -115,15 +115,23 @@ impl IndexEngine {
     }
 
     /// 单文件更新（监听器触发）
+    #[allow(dead_code)]
     pub fn update_file(&mut self, root: &Path, rel: &str) -> Option<NoteIndex> {
-        let full = root.join(rel);
-        if full.exists() {
-            let note = parse_file(root, rel)?;
-            self.notes.insert(rel.to_string(), note.clone());
-            Some(note)
-        } else {
-            self.notes.remove(rel);
-            None
+        let parsed = parse_file_for_update(root, rel);
+        self.apply_update(rel, parsed)
+    }
+
+    /// 写入已在外层（锁外）预解析完成的笔记条目
+    pub fn apply_update(&mut self, rel: &str, parsed: Option<NoteIndex>) -> Option<NoteIndex> {
+        match parsed {
+            Some(note) => {
+                self.notes.insert(rel.to_string(), note.clone());
+                Some(note)
+            }
+            None => {
+                self.notes.remove(rel);
+                None
+            }
         }
     }
 
@@ -271,6 +279,15 @@ impl IndexEngine {
 pub fn mtime_of(meta: &std::fs::Metadata) -> Result<u64> {
     use std::time::UNIX_EPOCH;
     Ok(meta.modified().context("无修改时间")?.duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+/// 供文件监听线程在全局锁外预解析单个 md 文件（文件已删除则返回 None）
+pub fn parse_file_for_update(root: &Path, rel: &str) -> Option<NoteIndex> {
+    let full = root.join(rel);
+    if !full.exists() {
+        return None;
+    }
+    parse_file(root, rel)
 }
 
 /// 读取并解析单个 md 文件（先查大小再读内容，避免超大 md 占满内存）

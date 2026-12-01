@@ -86,8 +86,7 @@ onMounted(async () => {
     if (payload.code_changed.length > 0 || payload.updated.length > 0 || payload.removed.length > 0) {
       vault.refreshVcsSoon();
     }
-    // 按父目录去重后再刷新文件树，避免构建/切换分支批量改动 50 个文件时发 50 次重复 list_dir IPC
-    const parentDirs = new Set<string>();
+    // 统一按去重后的已缓存祖先目录批量刷新文件树，避免大量文件改动引发重复 list_dir IPC 风暴
     const allChanged = [
       ...payload.updated.map((u) => u.path),
       ...payload.removed,
@@ -95,12 +94,16 @@ onMounted(async () => {
       ...payload.graph_changed,
       ...payload.code_changed,
     ];
-    for (const rel of allChanged) {
-      const idx = rel.lastIndexOf("/");
-      const parent = idx === -1 ? "" : rel.slice(0, idx);
-      if (!parentDirs.has(parent)) {
-        parentDirs.add(parent);
-        void vault.refreshParents(rel);
+    if (allChanged.length > 0) {
+      void vault.refreshDirs(allChanged);
+      const editableChanged = [
+        ...payload.updated.map((u) => u.path),
+        ...payload.code_changed,
+      ];
+      if (editableChanged.length > 0 || payload.removed.length > 0) {
+        void import("./lib/appHelpers").then((m) =>
+          m.syncExternalFileChanges(editableChanged, payload.removed),
+        );
       }
     }
     if (payload.canvas_changed.length > 0) {

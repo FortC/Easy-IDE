@@ -8,8 +8,11 @@ use std::path::Path;
 use tauri::AppHandle;
 
 /// git 可执行：settings.git_path 非空用之 → toolchain 自动探测取绝对路径 → 裸名 "git" 兜底
-fn git_exe(app: &AppHandle) -> String {
-    let settings = config::load_settings(app);
+fn git_exe(app: Option<&AppHandle>) -> String {
+    let settings = match app {
+        Some(a) => config::load_settings(a),
+        None => config::load_settings_standalone(),
+    };
     let prefer = settings.git_path.trim();
     if !prefer.is_empty() {
         return prefer.to_string();
@@ -23,7 +26,11 @@ fn git_exe(app: &AppHandle) -> String {
 
 /// 执行 git（stdout 为结果）；非零退出向上层返回 stderr 文本
 fn git_exec(app: &AppHandle, root: &Path, args: &[&str]) -> Result<String, String> {
-    let (code, stdout, stderr) = git_raw(app, root, args)?;
+    git_exec_opt(Some(app), root, args)
+}
+
+fn git_exec_opt(app: Option<&AppHandle>, root: &Path, args: &[&str]) -> Result<String, String> {
+    let (code, stdout, stderr) = git_raw_opt(app, root, args)?;
     if code != 0 {
         // 非 repo（"not a git repository"）等场景向上层返回错误文本
         return Err(stderr.trim().to_string());
@@ -34,6 +41,14 @@ fn git_exec(app: &AppHandle, root: &Path, args: &[&str]) -> Result<String, Strin
 /// 执行 git 返回 (退出码, stdout, stderr)，仅启动失败报错。
 /// `git diff --no-index` 等场景退出码 1 = "有差异"，是有效结果，由调用方自行判定。
 fn git_raw(app: &AppHandle, root: &Path, args: &[&str]) -> Result<(i32, String, String), String> {
+    git_raw_opt(Some(app), root, args)
+}
+
+fn git_raw_opt(
+    app: Option<&AppHandle>,
+    root: &Path,
+    args: &[&str],
+) -> Result<(i32, String, String), String> {
     let git = git_exe(app);
     // .cmd 走 cmd /C、.exe 直接启动；git_path 配成 Unix 脚本/未知格式时给可读报错（不裸报 os error 193）
     let mut cmd = toolchain::command_for(&git).map_err(|fmt| {
@@ -102,12 +117,17 @@ fn parse_porcelain_line(line: &str) -> Option<FileStatus> {
 }
 
 /// 当前分支：detached HEAD（abbrev-ref 得 "HEAD"）时显示 `HEAD@<短提交号>`
+#[allow(dead_code)]
 pub fn branch(app: &AppHandle, root: &Path) -> String {
-    let name = git_exec(app, root, &["rev-parse", "--abbrev-ref", "HEAD"])
+    branch_opt(Some(app), root)
+}
+
+fn branch_opt(app: Option<&AppHandle>, root: &Path) -> String {
+    let name = git_exec_opt(app, root, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     if name == "HEAD" {
-        let rev = revision(app, root);
+        let rev = revision_opt(app, root);
         if rev.is_empty() {
             "HEAD".to_string()
         } else {
@@ -119,15 +139,15 @@ pub fn branch(app: &AppHandle, root: &Path) -> String {
 }
 
 /// 短提交号（失败为空）
-pub fn revision(app: &AppHandle, root: &Path) -> String {
-    git_exec(app, root, &["rev-parse", "--short", "HEAD"])
+fn revision_opt(app: Option<&AppHandle>, root: &Path) -> String {
+    git_exec_opt(app, root, &["rev-parse", "--short", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
 }
 
 /// 本地领先 / 落后上游分支提交数（无上游时返回 0, 0）
-fn ahead_behind(app: &AppHandle, root: &Path) -> (u32, u32) {
-    let Ok(text) = git_exec(app, root, &["rev-list", "--left-right", "--count", "@{u}...HEAD"]) else {
+fn ahead_behind_opt(app: Option<&AppHandle>, root: &Path) -> (u32, u32) {
+    let Ok(text) = git_exec_opt(app, root, &["rev-list", "--left-right", "--count", "@{u}...HEAD"]) else {
         return (0, 0);
     };
     let mut parts = text.split_whitespace();
@@ -137,15 +157,15 @@ fn ahead_behind(app: &AppHandle, root: &Path) -> (u32, u32) {
 }
 
 /// origin 远端 URL
-fn remote_url(app: &AppHandle, root: &Path) -> String {
-    git_exec(app, root, &["remote", "get-url", "origin"])
+fn remote_url_opt(app: Option<&AppHandle>, root: &Path) -> String {
+    git_exec_opt(app, root, &["remote", "get-url", "origin"])
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
 }
 
 /// 工作区状态（porcelain 解析）。
 /// `repo_dir` = 已解析的仓库根（`vcs::resolve_repo` 给出），不是工作区根。
-pub fn status(app: &AppHandle, repo_dir: &Path) -> VcsStatus {
+pub fn status_opt(app: Option<&AppHandle>, repo_dir: &Path) -> VcsStatus {
     if !is_repo(repo_dir) {
         return VcsStatus {
             kind: "git".to_string(),
@@ -160,12 +180,12 @@ pub fn status(app: &AppHandle, repo_dir: &Path) -> VcsStatus {
             remote_url: String::new(),
         };
     }
-    let branch = branch(app, repo_dir);
-    let revision = revision(app, repo_dir);
-    let (ahead, behind) = ahead_behind(app, repo_dir);
-    let remote_url = remote_url(app, repo_dir);
+    let branch = branch_opt(app, repo_dir);
+    let revision = revision_opt(app, repo_dir);
+    let (ahead, behind) = ahead_behind_opt(app, repo_dir);
+    let remote_url = remote_url_opt(app, repo_dir);
     let mut files = Vec::new();
-    if let Ok(text) = git_exec(app, repo_dir, &["status", "--porcelain", "-uall"]) {
+    if let Ok(text) = git_exec_opt(app, repo_dir, &["status", "--porcelain", "-uall"]) {
         for line in text.lines() {
             if let Some(f) = parse_porcelain_line(line) {
                 files.push(f);
@@ -281,20 +301,29 @@ fn parse_git_blame_porcelain(text: &str) -> Vec<BlameLine> {
 }
 
 /// 获取单文件逐行提交追溯（`git blame --line-porcelain`）
-pub fn blame_file(app: &AppHandle, root: &Path, path: &str) -> Result<Vec<BlameLine>, String> {
-    let text = git_exec(app, root, &["blame", "--line-porcelain", "--", path])?;
+pub fn blame_file_opt(
+    app: Option<&AppHandle>,
+    root: &Path,
+    path: &str,
+) -> Result<Vec<BlameLine>, String> {
+    let text = git_exec_opt(app, root, &["blame", "--line-porcelain", "--", path])?;
     Ok(parse_git_blame_porcelain(&text))
 }
 
 /// 单文件 unified diff
-pub fn diff_file(app: &AppHandle, root: &Path, path: &str) -> Result<String, String> {
-    let d = git_exec(app, root, &["diff", "--", path])?;
+pub fn diff_file_opt(
+    app: Option<&AppHandle>,
+    root: &Path,
+    path: &str,
+) -> Result<String, String> {
+    let d = git_exec_opt(app, root, &["diff", "--", path])?;
     if !d.trim().is_empty() {
         return Ok(d);
     }
     // 未跟踪文件：diff against /dev/null（Windows 用 NUL）。
     // `git diff --no-index` 退出码 1 表示"发现差异"，是有效 diff，不能当错误吞掉。
-    let (code, stdout, _stderr) = git_raw(app, root, &["diff", "--no-index", "--", "NUL", path])?;
+    let (code, stdout, _stderr) =
+        git_raw_opt(app, root, &["diff", "--no-index", "--", "NUL", path])?;
     match code {
         0 | 1 => Ok(stdout),
         // NUL 不可用等异常：保持"没有差异内容"语义
@@ -303,9 +332,9 @@ pub fn diff_file(app: &AppHandle, root: &Path, path: &str) -> Result<String, Str
 }
 
 /// 最近提交
-pub fn log(app: &AppHandle, root: &Path, limit: usize) -> Vec<CommitInfo> {
+pub fn log_opt(app: Option<&AppHandle>, root: &Path, limit: usize) -> Vec<CommitInfo> {
     let mut out = Vec::new();
-    let Ok(text) = git_exec(
+    let Ok(text) = git_exec_opt(
         app,
         root,
         &["log", "-n", &limit.to_string(), "--pretty=%h%x09%an · %ad%x09%s", "--date=short"],

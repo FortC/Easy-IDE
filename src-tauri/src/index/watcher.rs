@@ -1,13 +1,23 @@
-//! 文件监听：notify 递归监听 vault，防抖后增量更新索引并向前端推送事件。
+//! 文件监听：notify 递归监听 vault，防抖后在全局锁外完成磁盘读与解析，
+//! 仅微秒级持锁写回内存索引并推送事件；索引缓存去抖异步落盘（避免每次保存都阻塞写数 MB JSON）。
 
-use crate::state::{AppState, VaultContext};
+use crate::code_index::engine::{prepare_file_update, PreparedCodeUpdate};
+use crate::index::engine::parse_file_for_update;
+use crate::state::AppState;
 use anyhow::Result;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
+
+/// 空闲防抖窗口：连续事件静默 180ms 后立即冲刷
+const DEBOUNCE_IDLE: Duration = Duration::from_millis(180);
+/// 最长等待上限：持续编辑/外部 Agent 批量写入时最多 600ms 必然冲刷一次，防止饥饿
+const DEBOUNCE_MAX_WAIT: Duration = Duration::from_millis(600);
+/// 索引缓存合并落盘间隔：避免每 400ms 自动保存一次就全量序列化数 MB JSON
+const CACHE_FLUSH_INTERVAL: Duration = Duration::from_secs(4);
 
 pub struct WatcherHandle {
     stop: Sender<()>,
@@ -47,6 +57,19 @@ fn is_in_excluded_dir(rel: &str) -> bool {
         .any(|dir| crate::code_index::engine::is_excluded_dir(dir))
 }
 
+/// 忽略原子写临时文件、编辑器交换文件与系统元数据文件，杜绝无意义的重绘风暴
+fn is_temp_or_noise_file(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let lower = name.to_ascii_lowercase();
+    lower.contains(".easyide-tmp.")
+        || lower.starts_with("~$")
+        || lower == ".ds_store"
+        || lower == "thumbs.db"
+        || lower.ends_with(".swp")
+        || lower.ends_with(".swx")
+        || lower.ends_with("~")
+}
+
 pub fn spawn(root: PathBuf, app: AppHandle) -> Result<WatcherHandle> {
     let (tx, rx): (Sender<Event>, Receiver<Event>) = std::sync::mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |res: std::result::Result<Event, notify::Error>| {
@@ -59,32 +82,72 @@ pub fn spawn(root: PathBuf, app: AppHandle) -> Result<WatcherHandle> {
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
         let mut pending: HashSet<PathBuf> = HashSet::new();
+        let mut first_pending_at: Option<Instant> = None;
+        let mut note_cache_dirty = false;
+        let mut code_cache_dirty = false;
+        let mut last_cache_flush = Instant::now();
+
         loop {
             if stop_rx.try_recv().is_ok() {
+                if !pending.is_empty() {
+                    let (nd, cd) = handle_batch(&app, &root, std::mem::take(&mut pending));
+                    note_cache_dirty |= nd;
+                    code_cache_dirty |= cd;
+                }
+                if note_cache_dirty || code_cache_dirty {
+                    flush_dirty_caches(&app, &root, note_cache_dirty, code_cache_dirty);
+                }
                 break;
             }
-            match rx.recv_timeout(Duration::from_millis(200)) {
+            match rx.recv_timeout(DEBOUNCE_IDLE) {
                 Ok(ev) => {
                     for p in ev.paths {
-                        // 尽早过滤排除目录（避免 mvn/npm 构建在 target/node_modules 下产生数万事件风暴）
+                        // 尽早过滤排除目录与临时文件（避免 mvn/npm 构建在 target/node_modules 下产生数万事件风暴）
                         let Ok(rel_os) = p.strip_prefix(&root) else { continue };
                         let rel = rel_os.to_string_lossy().replace('\\', "/");
-                        if rel.is_empty() || is_in_excluded_dir(&rel) {
+                        if rel.is_empty() || is_in_excluded_dir(&rel) || is_temp_or_noise_file(&rel) {
                             continue;
                         }
-                        // 忽略仍存在的目录事件；已删除路径（!p.exists()）放行以清理 .gitignore 等无后缀文件索引
+                        // 忽略仍存在的目录事件；已删除路径（!p.exists()）放行以清理索引
                         if !p.is_dir() {
+                            if pending.is_empty() {
+                                first_pending_at = Some(Instant::now());
+                            }
                             pending.insert(p);
                         }
                     }
+                    // 持续高频写入保护：达到最长等待上限立即冲刷一批，不无限延后
+                    if !pending.is_empty()
+                        && first_pending_at.is_some_and(|t| t.elapsed() >= DEBOUNCE_MAX_WAIT)
+                    {
+                        first_pending_at = None;
+                        let (nd, cd) = handle_batch(&app, &root, std::mem::take(&mut pending));
+                        note_cache_dirty |= nd;
+                        code_cache_dirty |= cd;
+                    }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if pending.is_empty() {
-                        continue;
+                    if !pending.is_empty() {
+                        first_pending_at = None;
+                        let (nd, cd) = handle_batch(&app, &root, std::mem::take(&mut pending));
+                        note_cache_dirty |= nd;
+                        code_cache_dirty |= cd;
                     }
-                    handle_batch(&app, &root, std::mem::take(&mut pending));
+                    if (note_cache_dirty || code_cache_dirty)
+                        && last_cache_flush.elapsed() >= CACHE_FLUSH_INTERVAL
+                    {
+                        flush_dirty_caches(&app, &root, note_cache_dirty, code_cache_dirty);
+                        note_cache_dirty = false;
+                        code_cache_dirty = false;
+                        last_cache_flush = Instant::now();
+                    }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    if note_cache_dirty || code_cache_dirty {
+                        flush_dirty_caches(&app, &root, note_cache_dirty, code_cache_dirty);
+                    }
+                    break;
+                }
             }
         }
     });
@@ -92,7 +155,37 @@ pub fn spawn(root: PathBuf, app: AppHandle) -> Result<WatcherHandle> {
     Ok(WatcherHandle { stop: stop_tx, _watcher: watcher })
 }
 
-fn handle_batch(app: &AppHandle, root: &std::path::Path, paths: HashSet<PathBuf>) {
+/// 锁外把脏缓存落盘（短暂持锁克隆快照，序列化与写盘完全不占全局锁）
+fn flush_dirty_caches(app: &AppHandle, root: &Path, note_dirty: bool, code_dirty: bool) {
+    let state = app.state::<AppState>();
+    let (note_snap, code_snap) = {
+        let guard = state.lock_vault();
+        let Some(vc) = guard.as_ref() else { return };
+        if vc.root != root {
+            return;
+        }
+        let n = if note_dirty {
+            Some((vc.engine.clone(), vc.cache_path.clone()))
+        } else {
+            None
+        };
+        let c = if code_dirty {
+            Some((vc.code_engine.clone(), vc.code_cache_path.clone()))
+        } else {
+            None
+        };
+        (n, c)
+    };
+    if let Some((engine, path)) = note_snap {
+        engine.save_cache(&path);
+    }
+    if let Some((code_engine, path)) = code_snap {
+        code_engine.save_cache(&path);
+    }
+}
+
+/// 返回 `(note_cache_dirty, code_cache_dirty)`
+fn handle_batch(app: &AppHandle, root: &Path, paths: HashSet<PathBuf>) -> (bool, bool) {
     let mut payload = VaultChangedPayload {
         updated: vec![],
         removed: vec![],
@@ -100,65 +193,94 @@ fn handle_batch(app: &AppHandle, root: &std::path::Path, paths: HashSet<PathBuf>
         graph_changed: vec![],
         code_changed: vec![],
     };
-    {
-        let state = app.state::<AppState>();
-        // 锁中毒不 panic：接管内部值继续用
-        let mut guard = state.vault.lock().unwrap_or_else(|p| p.into_inner());
-        let vc: &mut VaultContext = match guard.as_mut() {
-            Some(vc) => vc,
-            None => return,
-        };
-        if vc.root != root {
-            return; // 已经切换了 vault，丢弃旧事件
+
+    // 第一阶段：收集规范相对路径，并在微秒级锁内取出需要比对的旧 mtime/size 快照
+    let mut md_rels: Vec<String> = Vec::new();
+    let mut code_candidates: Vec<String> = Vec::new();
+    for full in paths {
+        let Ok(rel_os) = full.strip_prefix(root) else { continue };
+        let rel = rel_os.to_string_lossy().replace('\\', "/");
+        if rel.is_empty() || is_in_excluded_dir(&rel) || is_temp_or_noise_file(&rel) {
+            continue;
         }
-        for full in paths {
-            let Ok(rel_os) = full.strip_prefix(root) else { continue };
-            let rel = rel_os.to_string_lossy().replace('\\', "/");
-            if rel.is_empty() || is_in_excluded_dir(&rel) {
-                continue;
-            }
-            let lower = rel.to_lowercase();
-            let is_md = lower.ends_with(".md") || lower.ends_with(".markdown");
-            let is_canvas = lower.ends_with(".canvas");
-            let is_graph = lower.ends_with(".graph");
-            let is_text = vc.code_engine.is_trackable(&rel)
-                || vc.code_engine.files.contains_key(&rel)
-                || vc.engine.notes.contains_key(&rel);
-            if !is_md && !is_canvas && !is_graph && !is_text {
-                continue; // 二进制资源或无关目录变化不影响索引
-            }
-            if is_canvas {
-                payload.canvas_changed.push(rel);
-                continue;
-            }
-            if is_graph {
-                payload.graph_changed.push(rel);
-                continue;
-            }
-            if is_md {
-                match vc.engine.update_file(root, &rel) {
-                    Some(note) => payload.updated.push(note),
-                    None => payload.removed.push(rel),
-                }
-            } else {
-                // 代码/文本文件：只归代码索引管（笔记引擎不得吞非 md 文件）
-                payload.code_changed.push(rel);
-            }
-        }
-        if !payload.updated.is_empty() || !payload.removed.is_empty() {
-            vc.engine.save_cache(&vc.cache_path);
-        }
-        let mut actual_code_changed = Vec::new();
-        for rel in &payload.code_changed {
-            if vc.code_engine.update_file(root, rel) {
-                actual_code_changed.push(rel.clone());
-            }
-        }
-        payload.code_changed = actual_code_changed;
-        if !payload.code_changed.is_empty() {
-            vc.code_engine.save_cache(&vc.code_cache_path);
+        let lower = rel.to_ascii_lowercase();
+        if lower.ends_with(".canvas") {
+            payload.canvas_changed.push(rel);
+        } else if lower.ends_with(".graph") {
+            payload.graph_changed.push(rel);
+        } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
+            md_rels.push(rel);
+        } else {
+            code_candidates.push(rel);
         }
     }
+
+    // 锁内只做哈希查询：过滤出受追踪的代码文件并获取其先前 (mtime, size)
+    let code_prev: HashMap<String, Option<(u64, u64)>> = {
+        let state = app.state::<AppState>();
+        let guard = state.lock_vault();
+        let Some(vc) = guard.as_ref() else { return (false, false) };
+        if vc.root != root {
+            return (false, false);
+        }
+        let mut map = HashMap::new();
+        for rel in code_candidates {
+            if let Some(entry) = vc.code_engine.files.get(&rel) {
+                map.insert(rel, Some((entry.mtime, entry.size)));
+            } else if vc.code_engine.is_trackable(&rel) {
+                map.insert(rel, None);
+            }
+        }
+        map
+    };
+
+    // 第二阶段（完全锁外）：读盘、解析 Markdown、提取代码符号
+    let parsed_mds: Vec<(String, Option<crate::index::model::NoteIndex>)> = md_rels
+        .into_iter()
+        .map(|rel| {
+            let parsed = parse_file_for_update(root, &rel);
+            (rel, parsed)
+        })
+        .collect();
+
+    let prepared_codes: Vec<(String, PreparedCodeUpdate)> = code_prev
+        .into_iter()
+        .map(|(rel, prev)| {
+            let upd = prepare_file_update(root, &rel, prev);
+            (rel, upd)
+        })
+        .collect();
+
+    // 第三阶段（微秒级持锁）：仅做纯内存 BTreeMap 写入
+    let mut note_dirty = false;
+    let mut code_dirty = false;
+    {
+        let state = app.state::<AppState>();
+        let mut guard = state.lock_vault();
+        let Some(vc) = guard.as_mut() else { return (false, false) };
+        if vc.root != root {
+            return (false, false); // 已经切换了 vault，丢弃旧事件
+        }
+        for (rel, parsed) in parsed_mds {
+            match vc.engine.apply_update(&rel, parsed) {
+                Some(note) => {
+                    payload.updated.push(note);
+                    note_dirty = true;
+                }
+                None => {
+                    payload.removed.push(rel);
+                    note_dirty = true;
+                }
+            }
+        }
+        for (rel, upd) in prepared_codes {
+            if vc.code_engine.apply_prepared_update(&rel, upd) {
+                payload.code_changed.push(rel);
+                code_dirty = true;
+            }
+        }
+    }
+
     if !payload.updated.is_empty()
         || !payload.removed.is_empty()
         || !payload.canvas_changed.is_empty()
@@ -166,5 +288,21 @@ fn handle_batch(app: &AppHandle, root: &std::path::Path, paths: HashSet<PathBuf>
         || !payload.code_changed.is_empty()
     {
         let _ = app.emit("vault-changed", payload);
+    }
+    (note_dirty, code_dirty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_and_noise_files_are_filtered() {
+        assert!(is_temp_or_noise_file("src/.Foo.java.easyide-tmp.1234.1"));
+        assert!(is_temp_or_noise_file("docs/~$report.docx"));
+        assert!(is_temp_or_noise_file(".DS_Store"));
+        assert!(is_temp_or_noise_file("src/Main.java.swp"));
+        assert!(!is_temp_or_noise_file("src/Main.java"));
+        assert!(!is_temp_or_noise_file(".gitignore"));
     }
 }

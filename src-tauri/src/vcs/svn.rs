@@ -7,8 +7,11 @@ use std::path::Path;
 use tauri::AppHandle;
 
 /// svn 可执行：settings.svn_path 非空用之 → toolchain 自动探测取绝对路径 → 裸名 "svn" 兜底
-fn svn_exe(app: &AppHandle) -> String {
-    let settings = config::load_settings(app);
+fn svn_exe(app: Option<&AppHandle>) -> String {
+    let settings = match app {
+        Some(a) => config::load_settings(a),
+        None => config::load_settings_standalone(),
+    };
     let prefer = settings.svn_path.trim();
     if !prefer.is_empty() {
         return prefer.to_string();
@@ -22,6 +25,14 @@ fn svn_exe(app: &AppHandle) -> String {
 
 /// 执行 svn 返回 `(stdout, stderr)`；始终加 `--non-interactive` 防止认证/证书弹窗在无窗口后台挂死
 fn svn_exec_raw(app: &AppHandle, root: &Path, args: &[&str]) -> Result<(String, String), String> {
+    svn_exec_raw_opt(Some(app), root, args)
+}
+
+fn svn_exec_raw_opt(
+    app: Option<&AppHandle>,
+    root: &Path,
+    args: &[&str],
+) -> Result<(String, String), String> {
     let svn = svn_exe(app);
     // .cmd 走 cmd /C、.exe 直接启动；svn_path 配成 Unix 脚本/未知格式时给可读报错（不裸报 os error 193）
     let mut cmd = toolchain::command_for(&svn).map_err(|fmt| {
@@ -54,7 +65,11 @@ fn svn_exec_raw(app: &AppHandle, root: &Path, args: &[&str]) -> Result<(String, 
 
 /// 执行 svn（stdout 为结果）
 fn svn_exec(app: &AppHandle, root: &Path, args: &[&str]) -> Result<String, String> {
-    svn_exec_raw(app, root, args).map(|(stdout, _)| stdout)
+    svn_exec_raw_opt(Some(app), root, args).map(|(stdout, _)| stdout)
+}
+
+fn svn_exec_opt(app: Option<&AppHandle>, root: &Path, args: &[&str]) -> Result<String, String> {
+    svn_exec_raw_opt(app, root, args).map(|(stdout, _)| stdout)
 }
 
 /// 是否 SVN 工作副本。
@@ -99,13 +114,13 @@ fn map_status(st: char) -> &'static str {
 }
 
 /// svn info → (branch, revision, decoded_url)：优先走 `--xml`（恒为 UTF-8 且不受中文界面本地化影响），回退文本解析
-fn info(app: &AppHandle, root: &Path) -> (String, String, String) {
-    if let Ok(xml) = svn_exec(app, root, &["info", "--xml"]) {
+fn info_opt(app: Option<&AppHandle>, root: &Path) -> (String, String, String) {
+    if let Ok(xml) = svn_exec_opt(app, root, &["info", "--xml"]) {
         if let Some(parsed) = parse_info_xml(&xml) {
             return parsed;
         }
     }
-    let Ok(text) = svn_exec(app, root, &["info"]) else {
+    let Ok(text) = svn_exec_opt(app, root, &["info"]) else {
         return (String::new(), String::new(), String::new());
     };
     let mut url = String::new();
@@ -218,6 +233,10 @@ fn parse_status_xml(xml: &str) -> Option<Vec<FileStatus>> {
 /// 工作区状态（优先走 `svn status --xml` 保证 UTF-8，失败回退文本解析）。
 /// `repo_dir` = 已解析的工作副本根，不是工作区根。
 pub fn status(app: &AppHandle, repo_dir: &Path) -> VcsStatus {
+    status_opt(Some(app), repo_dir)
+}
+
+pub fn status_opt(app: Option<&AppHandle>, repo_dir: &Path) -> VcsStatus {
     if !is_repo(repo_dir) {
         return VcsStatus {
             kind: "svn".to_string(),
@@ -232,12 +251,12 @@ pub fn status(app: &AppHandle, repo_dir: &Path) -> VcsStatus {
             remote_url: String::new(),
         };
     }
-    let (branch, revision, remote_url) = info(app, repo_dir);
-    let files = if let Ok(xml) = svn_exec(app, repo_dir, &["status", "--xml"]) {
+    let (branch, revision, remote_url) = info_opt(app, repo_dir);
+    let files = if let Ok(xml) = svn_exec_opt(app, repo_dir, &["status", "--xml"]) {
         parse_status_xml(&xml).unwrap_or_default()
     } else {
         let mut fallback = Vec::new();
-        if let Ok(text) = svn_exec(app, repo_dir, &["status"]) {
+        if let Ok(text) = svn_exec_opt(app, repo_dir, &["status"]) {
             for line in text.lines() {
                 if let Some((st, path)) = parse_status_line(line) {
                     let norm = path.trim().replace('\\', "/");
@@ -321,14 +340,26 @@ fn parse_svn_blame_xml(xml: &str) -> Option<Vec<BlameLine>> {
 }
 
 /// 获取单文件逐行提交追溯（`svn blame --xml`）
-pub fn blame_file(app: &AppHandle, root: &Path, path: &str) -> Result<Vec<BlameLine>, String> {
-    let xml = svn_exec(app, root, &["blame", "--xml", "--", path])?;
+pub fn blame_file_opt(
+    app: Option<&AppHandle>,
+    root: &Path,
+    path: &str,
+) -> Result<Vec<BlameLine>, String> {
+    let xml = svn_exec_opt(app, root, &["blame", "--xml", "--", path])?;
     parse_svn_blame_xml(&xml).ok_or_else(|| "解析 SVN 提交追溯信息失败".to_string())
 }
 
 /// 单文件 unified diff（空输出 = 没有差异内容；加 `--` 防路径被当作命令行选项）
 pub fn diff_file(app: &AppHandle, root: &Path, path: &str) -> Result<String, String> {
-    svn_exec(app, root, &["diff", "--", path])
+    diff_file_opt(Some(app), root, path)
+}
+
+pub fn diff_file_opt(
+    app: Option<&AppHandle>,
+    root: &Path,
+    path: &str,
+) -> Result<String, String> {
+    svn_exec_opt(app, root, &["diff", "--", path])
 }
 
 /// 解析 `svn log --xml`（恒为 UTF-8，彻底消除 Windows 控制台代码页差异与日期本地化干扰）
@@ -387,13 +418,21 @@ fn parse_log_xml(xml: &str) -> Option<Vec<CommitInfo>> {
 
 /// 最近提交（优先走 `svn log --xml -l N` 保证中文提交说明无乱码，回退文本解析）
 pub fn log(app: &AppHandle, root: &Path, limit: usize) -> Result<Vec<CommitInfo>, String> {
+    log_opt(Some(app), root, limit)
+}
+
+pub fn log_opt(
+    app: Option<&AppHandle>,
+    root: &Path,
+    limit: usize,
+) -> Result<Vec<CommitInfo>, String> {
     let limit_str = limit.to_string();
-    if let Ok(xml) = svn_exec(app, root, &["log", "--xml", "-l", &limit_str]) {
+    if let Ok(xml) = svn_exec_opt(app, root, &["log", "--xml", "-l", &limit_str]) {
         if let Some(parsed) = parse_log_xml(&xml) {
             return Ok(parsed);
         }
     }
-    let text = svn_exec(app, root, &["log", "-l", &limit_str])?;
+    let text = svn_exec_opt(app, root, &["log", "-l", &limit_str])?;
     Ok(parse_log(&text))
 }
 

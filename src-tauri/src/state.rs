@@ -155,3 +155,18 @@ pub struct AppState {
     /// 启动目标（支持 --vault <dir> / 目录参数 / 文件参数 / --new-window）
     pub startup_target: Mutex<Option<StartupTarget>>,
 }
+
+impl AppState {
+    /// 获取 vault 互斥锁；若此前某线程意外 panic 导致锁中毒，平滑接管内部状态而非永久瘫痪
+    pub fn lock_vault(&self) -> std::sync::MutexGuard<'_, Option<VaultContext>> {
+        self.vault.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// 获取当前工作区根目录快照（微秒级持锁，绝不跨 IO/await）
+    pub fn vault_root(&self) -> Result<PathBuf, String> {
+        self.lock_vault()
+            .as_ref()
+            .map(|vc| vc.root.clone())
+            .ok_or_else(|| "尚未打开工作区".to_string())
+    }
+}

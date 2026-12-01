@@ -601,6 +601,10 @@ function placePick(clientX: number, clientY: number) {
   pickPos.y = Math.min(Math.max(8, clientY - r.top + 18), Math.max(8, r.height - h - 8));
 }
 
+/** Alt/Ctrl 悬停命中 rAF 节流（避免高回报率鼠标每毫秒触发 posAtCoords 布局测量） */
+let hoverRaf = 0;
+let hoverLastEvent: MouseEvent | null = null;
+
 /**
  * Alt/Ctrl+点击：取光标处标识符或 import 路径并跳转。
  * 只在代码语境生效（md 下无符号索引，故不启用）。
@@ -627,37 +631,56 @@ const gotoDefHandler = EditorView.domEventHandlers({
   mousemove(event, v) {
     if (isMd.value) return false;
     if (!isJumpMod(event)) {
+      if (hoverRaf) {
+        cancelAnimationFrame(hoverRaf);
+        hoverRaf = 0;
+      }
+      hoverLastEvent = null;
       clearAltHint(v);
       return false;
     }
-    const pos = v.posAtCoords({ x: event.clientX, y: event.clientY });
-    if (pos === null || pos === undefined) {
-      clearAltHint(v);
-      return false;
-    }
-    const line = v.state.doc.lineAt(pos);
-    const relPos = pos - line.from;
-    const word = wordAtPos(line.text, relPos);
-    if (!word) {
-      clearAltHint(v);
-      return false;
-    }
-    const isIdent = (ch: string) => /[\p{L}\p{N}_$]/u.test(ch);
-    let p = Math.min(relPos, Math.max(0, line.text.length - 1));
-    if (!isIdent(line.text[p] ?? "") && p > 0 && isIdent(line.text[p - 1] ?? "")) p -= 1;
-    while (p > 0 && isIdent(line.text[p - 1])) p -= 1;
-    const from = line.from + p;
-    const to = from + word.length;
-    if (altHint.on && altHint.from === from && altHint.to === to) {
-      return false;
-    }
-    altHint.on = true;
-    altHint.from = from;
-    altHint.to = to;
-    v.dispatch({ effects: hintEffect(Decoration.set(hintMark.range(from, to))) });
+    hoverLastEvent = event;
+    if (hoverRaf) return false;
+    hoverRaf = requestAnimationFrame(() => {
+      hoverRaf = 0;
+      const ev = hoverLastEvent;
+      hoverLastEvent = null;
+      if (!ev || !view || view !== v || !isJumpMod(ev)) {
+        clearAltHint(v);
+        return;
+      }
+      const pos = v.posAtCoords({ x: ev.clientX, y: ev.clientY });
+      if (pos === null || pos === undefined) {
+        clearAltHint(v);
+        return;
+      }
+      const line = v.state.doc.lineAt(pos);
+      const relPos = pos - line.from;
+      const word = wordAtPos(line.text, relPos);
+      if (!word) {
+        clearAltHint(v);
+        return;
+      }
+      const isIdent = (ch: string) => /[\p{L}\p{N}_$]/u.test(ch);
+      let p = Math.min(relPos, Math.max(0, line.text.length - 1));
+      if (!isIdent(line.text[p] ?? "") && p > 0 && isIdent(line.text[p - 1] ?? "")) p -= 1;
+      while (p > 0 && isIdent(line.text[p - 1])) p -= 1;
+      const from = line.from + p;
+      const to = from + word.length;
+      if (altHint.on && altHint.from === from && altHint.to === to) return;
+      altHint.on = true;
+      altHint.from = from;
+      altHint.to = to;
+      v.dispatch({ effects: hintEffect(Decoration.set(hintMark.range(from, to))) });
+    });
     return false;
   },
   mouseleave(_event, v) {
+    if (hoverRaf) {
+      cancelAnimationFrame(hoverRaf);
+      hoverRaf = 0;
+    }
+    hoverLastEvent = null;
     clearAltHint(v);
     return false;
   },
@@ -1110,6 +1133,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   if (flashTimer) window.clearTimeout(flashTimer);
+  if (hoverRaf) cancelAnimationFrame(hoverRaf);
+  hoverLastEvent = null;
   flushDocNow();
   editor.registerLiveFlush(null);
   view?.destroy();
@@ -1157,20 +1182,33 @@ watch(
   },
 );
 
-// 外部写入（属性面板 / 模板插入）→ 同步到编辑器
+// 外部写入（属性面板 / 模板插入 / 外部 Agent 与 CLI 修改磁盘后自动热同步）→ 增量同步到编辑器
 // 关键防串写：仅在 boundDocPath === editor.activePath 时同步，且必须置 syncing = true，
-// 防止切换文件时 watch(editor.content) 抢先在 watch(openToken) 之前触发 scheduleDocSync 把新文件内容误写回旧文件！
+// 并使用最小前后缀差异区间替换，避免全量替换导致视口跳回顶部或丢失光标位置。
 watch(
   () => editor.content,
   (c) => {
     if (!view || syncing || boundDocPath !== editor.activePath) return;
-    if (view.state.doc.toString() !== c) {
-      syncing = true;
-      try {
-        view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: c } });
-      } finally {
-        syncing = false;
-      }
+    const cur = view.state.doc.toString();
+    if (cur === c) return;
+    let start = 0;
+    const minLen = Math.min(cur.length, c.length);
+    while (start < minLen && cur.charCodeAt(start) === c.charCodeAt(start)) start++;
+    let endCur = cur.length;
+    let endNew = c.length;
+    while (endCur > start && endNew > start && cur.charCodeAt(endCur - 1) === c.charCodeAt(endNew - 1)) {
+      endCur--;
+      endNew--;
+    }
+    const prevScroll = view.scrollDOM.scrollTop;
+    syncing = true;
+    try {
+      view.dispatch({
+        changes: { from: start, to: endCur, insert: c.slice(start, endNew) },
+      });
+      view.scrollDOM.scrollTop = prevScroll;
+    } finally {
+      syncing = false;
     }
   },
 );

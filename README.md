@@ -6,7 +6,7 @@
 
 ## 核心特性
 
-- **极致轻快**：Tauri 2 + Vue 3 + CodeMirror 6 内核，冷启动 <1.2s，Windows 安装包约 3.8MB，**首屏主包 JS ≤ 250 KB**，不引入 LSP/Electron 等重依赖。
+- **极致轻快**：Tauri 2 + Vue 3 + CodeMirror 6 内核，冷启动 <1.2s，Windows 安装包约 3.8MB，**首屏主包 JS ≤ 250 KB（实测 234.5 KB）**，不引入 LSP/Electron 等重依赖。
 - **双语境架构**：自动识别「代码开发」与「笔记/小计」语境，运行栏、右侧面板与底部控制台按语境自适应切换；保留 EasyMD 文档中心、双链、小计、日历与关系图谱能力。
 - **仿 IDEA 核心开发体验**：
   - **四级全局检索与跨页签保留**：双击 Shift 全局搜索、`Ctrl+P` 文件、`Ctrl+N` 类、`Ctrl+Shift+Alt+N` 符号，切换页签保留关键词并支持 `Tab` 循环。
@@ -20,10 +20,53 @@
 - **完整 Git / SVN 与 Maven 工具箱**：
   - 支持 Git & SVN 状态树（一键展开最小变更层级）、差异对比、提交/推送/更新完整操作反馈与明细报告；内置 Maven 依赖树分析、冲突排查与增量包打包。
 - **本地优先与安全防线**：磁盘文件是唯一真相源，AI Key 与私有状态仅存本地；危险命令硬拦截，AI 写文件与执行命令均经就地确认门。
+- **外部 Agent 接入与 CLI 自动化（`easyide-cli`）**：
+  - 提供独立控制台原生命令行工具 `easyide-cli`，支持 `--json` 统一结构化输出与规范退出码，覆盖离线工作区索引检索、安全文件读写/补丁、Git/SVN、Maven 离线模块分析、文档中心、Skills 与工具链命令执行。
+  - 内置本地回环自动化桥接（`127.0.0.1` 随机端口 + 256 位随机令牌鉴权），支持外部 Agent 在线读取运行中 EasyIDE 活动上下文、跳行打开文件、刷新重载标签、查看编译问题与日志、触发小锤子热构建及运行配置。
+  - 内置标准 **MCP Stdio 服务端**（`easyide-cli mcp serve`），一条 JSON 配置即可接入 Claude Code / Codex / Cursor / Antigravity 等外部 Agent。
+
+## 外部 Agent / CLI 自动化接入
+
+在「设置 → CLI 自动化」中可一键将 `easyide-cli` 注册到用户 PATH、启停本地自动化桥接并复制 MCP 配置。
+
+```bash
+# 1. 工作区概览与高速检索（复用 EasyIDE 缓存，毫秒级响应）
+easyide-cli info --json
+easyide-cli search symbols UserService --json
+easyide-cli search text "TODO" --limit 50 --json
+
+# 2. 安全文件读写与精确补丁（经 safe_join 与 .easyide/recipes 写保护）
+easyide-cli file read src/Main.java --from-line 1 --to-line 80 --json
+easyide-cli file patch src/Main.java --old "oldCode()" --new "newCode()" --dry-run --json
+
+# 3. 在线操控运行中的 EasyIDE 窗口（自动匹配工作区或用 --pid 指定）
+easyide-cli ide instances --json
+easyide-cli ide context --json
+easyide-cli ide open src/Main.java --line 42 --focus
+easyide-cli ide hot-reload --scope auto --json
+easyide-cli ide problems --json
+
+# 4. 启动内置 MCP Stdio 服务端（支持 19 个结构化工具）
+easyide-cli mcp config
+easyide-cli mcp serve --workspace D:\your-project
+```
+
+MCP 客户端配置示例（Claude Code / Codex / Cursor / Antigravity）：
+
+```json
+{
+  "mcpServers": {
+    "easyide": {
+      "command": "easyide-cli",
+      "args": ["mcp", "serve"]
+    }
+  }
+}
+```
 
 ## 安装 / Install
 
-- **Windows 安装包（推荐）**：下载 `EasyIDE_0.3.1_x64-setup.exe`（中文向导、当前用户安装免管理员、自动注册右键菜单，内置灰度增量自动更新）。
+- **Windows 安装包（推荐）**：下载 `EasyIDE_0.4.0_x64-setup.exe`（中文向导、当前用户安装免管理员、自动注册右键菜单，内置 `easyide-cli.exe` 与灰度增量自动更新）。
   - 官网直链：[https://www.clblog.online/dl/v1/installer/easy-ide/windows-x64/latest](https://www.clblog.online/dl/v1/installer/easy-ide/windows-x64/latest)
   - GitHub Releases：[https://github.com/FortC/Easy-IDE/releases](https://github.com/FortC/Easy-IDE/releases)
 - **便携免安装版**：从 release 产物直接运行 `EasyIDE.exe`。
@@ -46,6 +89,7 @@
 npm install          # 安装前端依赖
 npm run tauri dev    # 开发模式运行
 npm run verify       # 前端类型检查 + 构建 + 首屏包体预算门禁
+npm run build:cli    # 编译 release 版 easyide-cli 命令行与 MCP 工具
 cargo test --manifest-path src-tauri/Cargo.toml   # Rust 单元测试
 npx tauri build      # 构建 release 可执行文件与 NSIS 安装包
 ```
@@ -59,8 +103,8 @@ npx tauri build      # 构建 release 可执行文件与 NSIS 安装包
 
 | 指标 | 预算 | 实测 |
 |---|---|---|
-| 首屏主包 JS | ≤ 250 KB | **249.8 KB**（gzip 85.8 KB） |
-| 首屏 CSS | ≤ 76 KB | **73.4 KB**（gzip 11.4 KB） |
+| 首屏主包 JS | ≤ 250 KB | **234.5 KB**（gzip 79.3 KB） |
+| 首屏 CSS | ≤ 76 KB | **65.9 KB**（gzip 10.5 KB） |
 | 10k 文件全量索引 | < 3s | **240 ms** |
 | 符号搜索 / 10k 全文搜索 | < 30ms / < 300ms | **3.4 ms / 37 ms** |
 | Windows 安装包 | < 15 MB | **约 3.8 MB** |

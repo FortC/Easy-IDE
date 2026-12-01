@@ -5,6 +5,27 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
+### Added
+- **新增 `easyide-cli` 原生命令行工具与内置 MCP Stdio 服务端（外部 Agent 自动化接入）**：
+  - 独立控制台二进制 `easyide-cli`（`src-tauri/src/bin/easyide-cli.rs` + `src-tauri/src/cli/`），零新增外部依赖，支持 `--json` 统一结构化信封与规范退出码（`0` 成功 / `1` 运行错误 / `2` 参数错误 / `3` 安全拦截 / `4` 无运行实例）。
+  - **离线工作区能力**：`info` / `tree` / `index rebuild` / `search (files|symbols|outline|text)` / `file (read|write|patch|diff)` / `vcs (status|diff|log|blame)` / `maven (modules|deps)` / `notes` / `docs scan` / `skills` / `recipes` / `run-configs` / `exec` / `doctor` / `schema` / `path (status|install|uninstall)`，完整复用桌面端缓存与安全护栏（`safe_join`、`.easyide/recipes/` 写保护、`is_dangerous` 危险命令硬拦截）。
+  - **本地 IDE 自动化桥接（`src-tauri/src/automation/mod.rs` + 懒加载 `src/lib/cliBridge.ts`）**：桌面实例仅在 `127.0.0.1` 随机端口监听并采用 256 位随机令牌恒时鉴权，登记至 `<配置目录>/instances/<pid>.json`（退出自动清理、客户端自动清扫过期 PID）；支持 `easyide-cli ide instances|status|context|open|reload|save|notify|refresh|focus|view|open-vault|console|problems|run|hot-reload|ai`。
+  - **内置标准 MCP Stdio 服务端（`easyide-cli mcp serve`）**：直接向 Claude Code / Codex / Cursor / Antigravity 暴露 19 个结构化工具，并提供 `easyide-cli mcp config` 与「设置 → CLI 自动化」面板一键复制配置与注册用户 PATH。
+
+### Changed & Fixed（稳定性与流畅性深度优化）
+- **Rust 后端锁争用消除与原子写加固**：
+  - `watcher.rs` 将磁盘读、Markdown 解析与代码符号提取全部移出全局 `AppState::vault` 互斥锁，加入 180ms/600ms 有界防抖、临时/交换文件过滤与 4s 合并异步缓存落盘，彻底消除每次保存或批量改文件时的全局锁阻塞。
+  - `fsops.rs` 与 `agent.rs` 会话读写全量切入 `spawn_blocking` 异步后台线程（回收站删除、大文件读写与目录列举不再卡主线程），并统一接入锁中毒平滑恢复 `AppState::lock_vault()`。
+  - 修复 `config::atomic_write` 同进程多线程临时文件名碰撞与 Windows 偶发重命名失败静默丢写隐患（唯一 PID+原子序号临时名 + 失败直写兜底），`write_text_file`、`docs_hub`、`temp-origins.json` 全量升级原子落盘。
+  - `agent.rs` 命令输出管道升级为 24ms / 32 行批量打包推送（`console-output-batch`），大幅降低 Maven/编译高并发日志下的 IPC 桥接开销。
+- **前端运行流畅性与并发保存稳定性提升**：
+  - 修复 `editor.ts` 单一全局自动保存计时器在多文件编辑时互相取消以及并发写盘乱序覆盖竞态，改为按文件维度的防抖计时器 + 串行写盘队列 + 引用计数 `saving`。
+  - 新增外部文件变更无闪烁原位热同步（`appHelpers.ts` + `SourceEditor.vue` 最小前后缀差异替换）：外部 Agent 或 CLI 改写磁盘文件后，干净态已打开标签自动无闪烁更新并保留光标与滚动位置，脏标签温和提示防覆盖。
+  - 优化 `ConsolePanel.vue`（入队预分类日志级别，消除每帧数千次正则重跑 + 拖拽 rAF 节流与卸载清理）、`Workspace.vue`（侧栏拖拽 rAF 节流且松手再落盘 localStorage）、`agent.ts`（AI 流式文本/思考帧合并 + 过期早到缓冲清理）、`vault.ts`（祖先目录去重批量刷新）与 `SourceEditor.vue`（Alt/Ctrl 悬停 rAF 节流）。
+  - `RunBar` 改为带 34px 零位移占位的异步懒加载组件，**首屏主包 JS 降至 234.5 KB（−15.3 KB）、首屏 CSS 降至 65.9 KB（−7.5 KB）**。
+
 ## [0.3.1] - 2026-11-30
 
 ### Added

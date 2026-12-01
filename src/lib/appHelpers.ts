@@ -9,8 +9,13 @@ import { useVaultStore } from "../stores/vault";
 import { t } from "../i18n";
 
 let autoUpdateScheduled = false;
+let cliBridgeBooted = false;
 
 function scheduleAutoUpdateCheck() {
+  if (!cliBridgeBooted) {
+    cliBridgeBooted = true;
+    void import("./cliBridge").then((m) => m.initCliBridge());
+  }
   if (autoUpdateScheduled) return;
   autoUpdateScheduled = true;
   // 冷启动 4.5 秒后再静默检查，确保完全不抢占首屏与工作区索引资源
@@ -370,5 +375,58 @@ export async function editorCreateFileAtRoot(name: string): Promise<void> {
     ui.notify(`已新建文件「${clean}」`, "success");
   } catch (e) {
     ui.notify(String(e), "error");
+  }
+}
+
+/**
+ * 外部磁盘变更（CLI 工具、外部 Agent、git checkout 等）热同步到当前已打开的编辑器标签：
+ * - 未修改（clean）的标签自动从磁盘无闪烁原位重载，保留光标与滚动位置；
+ * - 有未保存本地修改（dirty）的标签绝不覆盖用户内容，仅温和提示一次；
+ * - 磁盘已删除且未修改的标签静默保持或通知用户，不覆盖。
+ */
+const conflictNotifiedAt = new Map<string, number>();
+
+export async function syncExternalFileChanges(
+  changedPaths: string[],
+  removedPaths: string[],
+): Promise<void> {
+  const editor = useEditorStore();
+  const ui = useUiStore();
+  if (!editor.tabs.length) return;
+
+  const openSet = new Set(editor.tabs);
+  const targets = changedPaths.filter((p) => openSet.has(p));
+  for (const path of targets) {
+    const doc = editor.docs[path];
+    if (!doc || doc.unloaded) continue;
+    if (editor.tabDirty(path)) {
+      const now = Date.now();
+      const prev = conflictNotifiedAt.get(path) ?? 0;
+      if (now - prev > 10_000) {
+        conflictNotifiedAt.set(path, now);
+        const name = path.split("/").pop() || path;
+        ui.notify(`「${name}」在外部已修改，当前存在未保存编辑，请核对后再保存`, "info");
+      }
+      continue;
+    }
+    try {
+      const fresh = await api.readTextFile(path);
+      // 读盘期间用户可能刚输入了新内容，二次确认仍为干净态再重载
+      const cur = editor.docs[path];
+      if (!cur || cur.unloaded || editor.tabDirty(path)) continue;
+      if (fresh !== cur.content) {
+        editor.reloadDoc(path, fresh, false);
+      }
+    } catch {
+      /* 文件可能瞬间被移动/删除，忽略 */
+    }
+  }
+
+  for (const path of removedPaths) {
+    if (!openSet.has(path)) continue;
+    const doc = editor.docs[path];
+    if (doc && !editor.tabDirty(path)) {
+      editor.removePath(path);
+    }
   }
 }

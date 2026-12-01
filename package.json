@@ -1,11 +1,12 @@
 {
   "name": "easyide",
   "private": true,
-  "version": "0.3.1",
+  "version": "0.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
+    "build:cli": "cargo build --manifest-path src-tauri/Cargo.toml --release --bin easyide-cli",
     "verify": "npm run build && node scripts/check-bundle.mjs",
     "preview": "vite preview",
     "tauri": "tauri",

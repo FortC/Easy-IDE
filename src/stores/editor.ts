@@ -28,6 +28,23 @@ function loadDecodeProps(): boolean {
 }
 
 let _liveFlushFn: (() => void) | null = null;
+/** 按文件维度的自动保存计时器与写盘串行链（避免多文件互清定时器、并发保存乱序覆盖） */
+const _saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const _saveChains = new Map<string, Promise<void>>();
+let _savingCount = 0;
+
+function clearAllSaveTimers() {
+  for (const t of _saveTimers.values()) clearTimeout(t);
+  _saveTimers.clear();
+}
+
+function clearSaveTimer(path: string) {
+  const t = _saveTimers.get(path);
+  if (t) {
+    clearTimeout(t);
+    _saveTimers.delete(path);
+  }
+}
 
 /** 当前打开的标签集合与编辑模式（多标签 + 固定标签 + 延迟同步缓冲） */
 export const useEditorStore = defineStore("editor", {
@@ -61,7 +78,6 @@ export const useEditorStore = defineStore("editor", {
     selectionChars: 0,
     /** 当前文件自动识别的缩进风格（Tab / 2 空格 / 4 空格） */
     indentLabel: "4 空格",
-    _saveTimer: null as ReturnType<typeof setTimeout> | null,
   }),
   getters: {
     isOpen: (s) => s.activePath !== "",
@@ -344,11 +360,14 @@ export const useEditorStore = defineStore("editor", {
     scheduleSave(targetPath?: string) {
       const path = targetPath || this.activePath;
       if (!path) return;
-      if (this._saveTimer) clearTimeout(this._saveTimer);
-      this._saveTimer = setTimeout(() => {
-        this._saveTimer = null;
-        void this.save(path);
-      }, 400);
+      clearSaveTimer(path);
+      _saveTimers.set(
+        path,
+        setTimeout(() => {
+          _saveTimers.delete(path);
+          void this.save(path);
+        }, 400),
+      );
     },
     /** 统一落盘：先写工作区内文件；临时打开的文档再回写原始文件 */
     async persistDoc(path: string, d: DocState) {
@@ -360,37 +379,45 @@ export const useEditorStore = defineStore("editor", {
     },
     async save(targetPath?: string) {
       const path = targetPath || this.activePath;
+      if (!path) return;
       if (path === this.activePath) {
         this.flushLiveEditor();
-        if (this._saveTimer) {
-          clearTimeout(this._saveTimer);
-          this._saveTimer = null;
-        }
       }
-      const d = path ? this.docs[path] : null;
-      if (!path || !d || d.unloaded || d.content === d.savedContent) {
-        if (path) this.liveDirty[path] = false;
-        return;
-      }
-      const snap = d.content;
-      this.saving = true;
-      try {
-        if (!this.docs[path]) return;
-        await this.persistDoc(path, { ...d, content: snap });
-        if (this.docs[path]) {
-          this.docs[path].savedContent = snap;
-          const stillDirty = this.docs[path].content !== snap;
-          this.liveDirty[path] = stillDirty;
-          if (stillDirty) {
-            this.scheduleSave(path);
+      clearSaveTimer(path);
+      const prev = _saveChains.get(path) ?? Promise.resolve();
+      const run = prev
+        .catch(() => undefined)
+        .then(async () => {
+          const d = this.docs[path];
+          if (!d || d.unloaded || d.content === d.savedContent) {
+            this.liveDirty[path] = false;
+            return;
           }
-        }
-      } catch (e) {
-        const { useUiStore } = await import("./ui");
-        useUiStore().notify(`保存失败：${String(e)}`, "error");
-      } finally {
-        this.saving = false;
-      }
+          const snap = d.content;
+          _savingCount++;
+          this.saving = true;
+          try {
+            await this.persistDoc(path, { ...d, content: snap });
+            const cur = this.docs[path];
+            if (cur) {
+              cur.savedContent = snap;
+              const stillDirty = cur.content !== snap;
+              this.liveDirty[path] = stillDirty;
+              if (stillDirty) {
+                this.scheduleSave(path);
+              }
+            }
+          } catch (e) {
+            const { useUiStore } = await import("./ui");
+            useUiStore().notify(`保存失败：${String(e)}`, "error");
+          } finally {
+            _savingCount = Math.max(0, _savingCount - 1);
+            this.saving = _savingCount > 0;
+          }
+        });
+      _saveChains.set(path, run);
+      await run;
+      if (_saveChains.get(path) === run) _saveChains.delete(path);
     },
     cycleMode() {
       const order: EditMode[] = ["source", "split", "preview"];
@@ -402,7 +429,10 @@ export const useEditorStore = defineStore("editor", {
       this.persistSession();
     },
     reset() {
-      if (this._saveTimer) clearTimeout(this._saveTimer);
+      clearAllSaveTimers();
+      _saveChains.clear();
+      _savingCount = 0;
+      this.saving = false;
       this.tabs = [];
       this.recentFiles = [];
       this.closedTabs = [];
@@ -457,13 +487,12 @@ export const useEditorStore = defineStore("editor", {
       const prefix = `${path}/`;
       const isHit = (p: string) => p === path || p.startsWith(prefix);
       if (!this.tabs.some(isHit)) return;
-      if (this.activePath && isHit(this.activePath) && this._saveTimer) {
-        clearTimeout(this._saveTimer);
-        this._saveTimer = null;
-      }
       const activeIdx = this.tabs.indexOf(this.activePath);
       for (const k of Object.keys(this.docs)) {
-        if (isHit(k)) delete this.docs[k];
+        if (isHit(k)) {
+          clearSaveTimer(k);
+          delete this.docs[k];
+        }
       }
       for (const k of Object.keys(this.pinned)) {
         if (isHit(k)) delete this.pinned[k];
@@ -479,14 +508,16 @@ export const useEditorStore = defineStore("editor", {
       }
       this.persistSession();
     },
-    /** 外部写入（Agent 提案落盘等）后同步标签内容，不触发自动保存 */
-    reloadDoc(path: string, content: string) {
+    /** 外部写入（Agent 提案落盘、CLI 修改或磁盘监听刷新）后同步标签内容；默认原位增量更新，保留光标与滚动位置 */
+    reloadDoc(path: string, content: string, resetView = false) {
       const d = this.docs[path];
       if (!d) return;
+      clearSaveTimer(path);
       d.content = content;
       d.savedContent = content;
+      d.unloaded = false;
       this.liveDirty[path] = false;
-      if (this.activePath === path) {
+      if (resetView && this.activePath === path) {
         this.pendingJump = null;
         this.openToken++;
       }

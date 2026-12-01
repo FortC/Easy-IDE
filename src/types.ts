@@ -153,6 +153,8 @@ export interface AppSettings {
   update_channel?: string;
   /** 启动后静默自动检查灰度更新 */
   update_auto_check?: boolean;
+  /** 本地自动化桥接（127.0.0.1 随机端口 + 令牌鉴权，供 easyide-cli 与外部 Agent 接入） */
+  automation_bridge_enabled?: boolean;
 }
 
 export interface AiProfile {

@@ -341,20 +341,35 @@ function onStackLinkClick(file: string, line: number) {
   void openFileAtLine(file, line);
 }
 
+let cleanupDrag: (() => void) | null = null;
 function startDrag(e: MouseEvent) {
   e.preventDefault();
   ui.consoleVisible = true;
   const startY = e.clientY;
   const startH = height.value;
+  let raf = 0;
+  let nextH = startH;
   document.body.classList.add("is-resizing", "is-row-resizing");
   const onMove = (ev: MouseEvent) => {
-    height.value = Math.min(540, Math.max(120, startH - (ev.clientY - startY)));
+    nextH = Math.min(540, Math.max(120, startH - (ev.clientY - startY)));
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      height.value = nextH;
+    });
   };
   const onUp = () => {
+    if (raf) {
+      cancelAnimationFrame(raf);
+      raf = 0;
+      height.value = nextH;
+    }
     document.body.classList.remove("is-resizing", "is-row-resizing");
     window.removeEventListener("mousemove", onMove);
     window.removeEventListener("mouseup", onUp);
+    cleanupDrag = null;
   };
+  cleanupDrag = onUp;
   window.addEventListener("mousemove", onMove);
   window.addEventListener("mouseup", onUp);
 }
@@ -420,7 +435,7 @@ const outputRows = computed<OutputRow[]>(() => {
     }
     for (let i = 0; i < run.lines.length; i++) {
       const l = run.lines[i];
-      const lvl = classifyLogLevel(l.line, l.stderr);
+      const lvl = l.lvl ?? classifyLogLevel(l.line, l.stderr);
       if (errOnly && lvl !== "err") continue;
       if (q && !l.line.toLowerCase().includes(q)) continue;
       rows.push({ key: `${run.id}:${i}`, text: l.line, lvl });
@@ -732,6 +747,8 @@ onMounted(() => {
 onUnmounted(() => {
   unmounted = true;
   if (filterTimer) clearTimeout(filterTimer);
+  if (filterTimer) clearTimeout(filterTimer);
+  cleanupDrag?.();
   window.removeEventListener("mouseup", onWinMouseUp);
   window.removeEventListener("mousedown", closeCtx);
   window.removeEventListener("emd-terminal-run", onTerminalRunEvent);

@@ -32,7 +32,7 @@
       <!-- 主区域：编辑区为默认视图；canvas / jot 属于「文件类型视图」走主区（随文件打开）；
            图谱 / 日历是左侧大模块入口进来的全幅视图，左右栏保持可见（无布局跳变） -->
       <div class="ws-main">
-        <RunBar v-if="ui.showRunBar && ui.view === 'editor'" />
+        <component :is="asyncRunBar" v-if="ui.showRunBar && ui.view === 'editor'" />
         <transition name="emd-view" mode="out-in">
           <div :key="ui.view" class="ws-main-inner">
             <EditorPane v-if="ui.view === 'editor'" />
@@ -141,7 +141,6 @@ import Icon from "../components/common/Icon.vue";
 import BaseTabs from "../components/common/BaseTabs.vue";
 import FileExplorer from "../components/sidebar/FileExplorer.vue";
 import EditorPane from "../components/editor/EditorPane.vue";
-import RunBar from "../components/agent/RunBar.vue";
 import AgentPanel from "../components/agent/AgentPanel.vue";
 import { useUiStore } from "../stores/ui";
 import { useRecipeStore } from "../stores/recipe";
@@ -162,6 +161,14 @@ const asyncLoading = defineComponent({
     ]),
 });
 
+const asyncRunBarStub = defineComponent({
+  render: () => h("div", { class: "ws-rb-stub" }),
+});
+const asyncRunBar = defineAsyncComponent({
+  loader: () => import("../components/agent/RunBar.vue"),
+  loadingComponent: asyncRunBarStub,
+  delay: 0,
+});
 const asyncNotes = defineAsyncComponent({ loader: () => import("../components/sidebar/NoteListPanel.vue"), loadingComponent: asyncLoading });
 const asyncJots = defineAsyncComponent({ loader: () => import("../components/sidebar/JotPanel.vue"), loadingComponent: asyncLoading });
 const asyncTags = defineAsyncComponent({ loader: () => import("../components/sidebar/TagPanel.vue"), loadingComponent: asyncLoading });
@@ -329,13 +336,13 @@ const initW = loadWidths();
 const leftW = ref(initW.left);
 const rightW = ref(initW.right);
 
-watch([leftW, rightW], ([l, r]) => {
+function persistWidths() {
   try {
-    localStorage.setItem(WIDTH_KEY, JSON.stringify({ left: l, right: r }));
+    localStorage.setItem(WIDTH_KEY, JSON.stringify({ left: leftW.value, right: rightW.value }));
   } catch {
     /* 忽略 */
   }
-});
+}
 
 // 语境变化 → 校正右栏 tab（不在新语境集合内则回落 AI，不重置 AI 会话）
 watch(
@@ -347,18 +354,34 @@ function startDrag(which: "left" | "right", ev: MouseEvent) {
   ev.preventDefault();
   const startX = ev.clientX;
   const startW = which === "left" ? leftW.value : rightW.value;
+  let raf = 0;
+  let pendingW = startW;
+  const applyW = () => {
+    if (which === "left") leftW.value = pendingW;
+    else rightW.value = pendingW;
+  };
   const onMove = (e: MouseEvent) => {
-    if (which === "left") {
-      leftW.value = Math.min(460, Math.max(220, startW + e.clientX - startX));
-    } else {
-      rightW.value = Math.min(520, Math.max(220, startW - (e.clientX - startX)));
-    }
+    pendingW =
+      which === "left"
+        ? Math.min(460, Math.max(220, startW + e.clientX - startX))
+        : Math.min(520, Math.max(220, startW - (e.clientX - startX)));
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      applyW();
+    });
   };
   const onUp = () => {
+    if (raf) {
+      cancelAnimationFrame(raf);
+      raf = 0;
+      applyW();
+    }
     window.removeEventListener("mousemove", onMove);
     window.removeEventListener("mouseup", onUp);
     document.body.classList.remove("is-resizing", "is-col-resizing");
     cleanupDrag = null;
+    persistWidths();
   };
   cleanupDrag = onUp;
   document.body.classList.add("is-resizing", "is-col-resizing");
@@ -372,6 +395,7 @@ const DEFAULT_W = { left: 268, right: 320 } as const;
 function resetWidth(which: "left" | "right") {
   if (which === "left") leftW.value = DEFAULT_W.left;
   else rightW.value = DEFAULT_W.right;
+  persistWidths();
 }
 
 /** 键盘调节栏宽：←/→ 每步 10px，Home 复位。方向与拖拽一致（左栏往右变宽、右栏往左变宽） */
@@ -386,6 +410,7 @@ function onResizerKey(which: "left" | "right", e: KeyboardEvent) {
   e.preventDefault();
   if (which === "left") leftW.value = Math.min(460, Math.max(220, next));
   else rightW.value = Math.min(520, Math.max(220, next));
+  persistWidths();
 }
 </script>
 
@@ -437,6 +462,12 @@ function onResizerKey(which: "left" | "right", e: KeyboardEvent) {
   flex: 1 1 auto;
   min-width: 0;
   width: 100%;
+}
+.ws-rb-stub {
+  height: 34px;
+  flex-shrink: 0;
+  background: var(--background-secondary);
+  border-bottom: 1px solid var(--background-modifier-border);
 }
 .ws-cs-stub {
   height: 28px;

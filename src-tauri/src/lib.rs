@@ -1,6 +1,8 @@
 //! EasyIDE 入口：命令注册 + 自定义资源协议。
 //! emdasset://vault/<percent-encoded 相对路径> —— 只允许读当前 vault 内文件。
 
+mod automation;
+pub mod cli;
 mod code_index;
 mod commands;
 mod difflib;
@@ -68,6 +70,12 @@ pub fn run() {
             // 系统托盘：仅主实例创建（分身窗口自动跳过，关闭即干净退出）
             if let Err(e) = tray::init(app.handle()) {
                 eprintln!("[托盘] 创建失败，关闭窗口将直接退出：{}", e);
+            }
+            // 本地 IDE 自动化桥接（127.0.0.1 随机端口 + 随机令牌，供 easyide-cli 与外部 Agent 接入）
+            if config::load_settings(app.handle()).automation_bridge_enabled {
+                if let Err(e) = automation::start(app.handle().clone()) {
+                    eprintln!("[自动化桥接] 启动失败：{}", e);
+                }
             }
             Ok(())
         })
@@ -224,14 +232,19 @@ pub fn run() {
             updater::updater_check,
             updater::updater_download,
             updater::updater_apply_and_restart,
+            automation::cli_bridge_reply,
+            automation::automation_info,
+            automation::automation_set_enabled,
+            automation::cli_path_manage,
         ])
         .build(tauri::generate_context!())
         .expect("EasyIDE 启动失败")
         .run(|_app, event| {
             // 退出清理钩子（ExitRequested 与 Exit 都幂等，重复调用安全）：
-            // 杀掉所有已登记子进程树 + 终止终端 ConPTY 会话，杜绝僵尸进程
+            // 杀掉所有已登记子进程树 + 终止终端 ConPTY 会话 + 清理自动化桥接实例登记，杜绝僵尸进程与残留文件
             match event {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                    automation::stop();
                     commands::agent::kill_all_tracked();
                     commands::team::kill_all_tracked();
                     commands::terminal::kill_session();

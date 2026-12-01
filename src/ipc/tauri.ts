@@ -231,6 +231,12 @@ export const api = {
     listen<{ id: number; error: string }>("agent-error", (ev) => cb(ev.payload)),
   onConsoleOutput: (cb: (e: { id: number; line: string; stderr: boolean }) => void): Promise<UnlistenFn> =>
     listen<{ id: number; line: string; stderr: boolean }>("console-output", (ev) => cb(ev.payload)),
+  onConsoleOutputBatch: (
+    cb: (e: { id: number; line: string; stderr: boolean }[]) => void,
+  ): Promise<UnlistenFn> =>
+    listen<{ id: number; line: string; stderr: boolean }[]>("console-output-batch", (ev) =>
+      cb(ev.payload),
+    ),
   onConsoleExit: (cb: (e: { id: number; code: number | null }) => void): Promise<UnlistenFn> =>
     listen<{ id: number; code: number | null }>("console-exit", (ev) => cb(ev.payload)),
   onWorkspaceIndexed: (cb: () => void): Promise<UnlistenFn> =>

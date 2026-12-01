@@ -8,7 +8,7 @@ use tauri::State;
 #[tauri::command]
 pub async fn rebuild_index(state: State<'_, AppState>) -> Result<Vec<NoteIndex>, String> {
     let (root, cache_path) = {
-        let guard = state.vault.lock().map_err(|e| e.to_string())?;
+        let guard = state.lock_vault();
         let vc = guard.as_ref().ok_or("尚未打开知识库")?;
         (vc.root.clone(), vc.cache_path.clone())
     };
@@ -23,7 +23,7 @@ pub async fn rebuild_index(state: State<'_, AppState>) -> Result<Vec<NoteIndex>,
     .await
     .map_err(|e| format!("后台任务异常：{}", e))??;
     // 装配回内存（扫描期间已切换工作区则丢弃本次结果）
-    let mut guard = state.vault.lock().map_err(|e| e.to_string())?;
+    let mut guard = state.lock_vault();
     let vc = guard.as_mut().ok_or("尚未打开知识库")?;
     if vc.root != root {
         return Err("工作区已切换，重建结果已丢弃，请重试".into());
@@ -34,7 +34,7 @@ pub async fn rebuild_index(state: State<'_, AppState>) -> Result<Vec<NoteIndex>,
 
 #[tauri::command]
 pub fn get_all_notes(state: State<'_, AppState>) -> Result<Vec<NoteIndex>, String> {
-    let guard = state.vault.lock().map_err(|e| e.to_string())?;
+    let guard = state.lock_vault();
     match guard.as_ref() {
         Some(vc) => Ok(vc.engine.all_notes()),
         None => Ok(vec![]),
@@ -43,7 +43,7 @@ pub fn get_all_notes(state: State<'_, AppState>) -> Result<Vec<NoteIndex>, Strin
 
 #[tauri::command]
 pub fn get_tags(state: State<'_, AppState>) -> Result<Vec<TagCount>, String> {
-    let guard = state.vault.lock().map_err(|e| e.to_string())?;
+    let guard = state.lock_vault();
     match guard.as_ref() {
         Some(vc) => Ok(vc.engine.tag_counts()),
         None => Ok(vec![]),
@@ -52,7 +52,7 @@ pub fn get_tags(state: State<'_, AppState>) -> Result<Vec<TagCount>, String> {
 
 #[tauri::command]
 pub fn get_backlinks(state: State<'_, AppState>, path: String) -> Result<Vec<Backlink>, String> {
-    let guard = state.vault.lock().map_err(|e| e.to_string())?;
+    let guard = state.lock_vault();
     match guard.as_ref() {
         Some(vc) => Ok(vc.engine.backlinks(&path)),
         None => Ok(vec![]),
@@ -61,7 +61,7 @@ pub fn get_backlinks(state: State<'_, AppState>, path: String) -> Result<Vec<Bac
 
 #[tauri::command]
 pub fn resolve_link(state: State<'_, AppState>, target: String) -> Result<ResolveResult, String> {
-    let guard = state.vault.lock().map_err(|e| e.to_string())?;
+    let guard = state.lock_vault();
     match guard.as_ref() {
         Some(vc) => Ok(vc.engine.resolve(&target)),
         None => Ok(ResolveResult { path: None, ambiguous: false }),

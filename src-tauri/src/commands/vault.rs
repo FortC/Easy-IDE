@@ -56,7 +56,7 @@ pub(crate) fn open_vault_inner(
     // 关闭旧 vault 的监听与旧工作区终端会话（避免新工作区复用旧目录的 cmd.exe）
     {
         let state = app.state::<AppState>();
-        let mut guard = state.vault.lock().map_err(|e| e.to_string())?;
+        let mut guard = state.lock_vault();
         if let Some(old) = guard.as_mut() {
             if let Some(w) = old.watcher.take() {
                 w.stop();
@@ -86,7 +86,7 @@ pub(crate) fn open_vault_inner(
     let bg_code_cache_path = code_cache_path.clone();
     {
         let state = app.state::<AppState>();
-        let mut guard = state.vault.lock().map_err(|e| e.to_string())?;
+        let mut guard = state.lock_vault();
         *guard = Some(VaultContext {
             root: root.clone(),
             engine,
@@ -103,6 +103,9 @@ pub(crate) fn open_vault_inner(
     let mut settings = config::load_settings(&app);
     settings.last_vault = Some(path.clone());
     config::save_settings(&app, &settings);
+
+    // 同步本地自动化桥接实例的工作区路径，供 easyide-cli 自动路由到本窗口
+    crate::automation::update_workspace(Some(&path));
 
     // 窗口标题带项目名
     if let Some(w) = app.get_webview_window("main") {
@@ -162,7 +165,7 @@ pub(crate) fn open_vault_inner(
 #[tauri::command]
 pub fn close_vault(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     {
-        let mut guard = state.vault.lock().map_err(|e| e.to_string())?;
+        let mut guard = state.lock_vault();
         if let Some(vc) = guard.as_mut() {
             if let Some(w) = vc.watcher.take() {
                 w.stop();
@@ -170,6 +173,7 @@ pub fn close_vault(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
         }
         *guard = None;
     }
+    crate::automation::update_workspace(None);
     crate::commands::terminal::kill_session();
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.set_title("EasyIDE");

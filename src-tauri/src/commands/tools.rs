@@ -18,13 +18,9 @@ fn parse_kind(kind: Option<String>) -> Option<vcs::VcsKind> {
     kind.as_deref().and_then(vcs::VcsKind::parse)
 }
 
-/// 取工作区根目录快照（锁内取值，不跨 await 持锁）
+/// 取工作区根目录快照（微秒级持锁，锁中毒自动恢复，不跨 IO/await）
 fn vault_root(state: &State<'_, AppState>) -> Result<PathBuf, String> {
-    let guard = state.vault.lock().map_err(|e| e.to_string())?;
-    guard
-        .as_ref()
-        .map(|vc| vc.root.clone())
-        .ok_or_else(|| "尚未打开工作区".to_string())
+    state.vault_root()
 }
 
 #[tauri::command]

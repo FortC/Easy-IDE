@@ -635,6 +635,7 @@ export const en: Record<string, string> = {
   "st.ai": "AI",
   "st.appearance": "Appearance",
   "st.mcp": "Cloud Sync (MCP)",
+  "st.cli": "CLI & Automation",
   "st.about": "About",
   "st.about.tagline": "A local-first AI code IDE",
   "st.about.version": "Version",

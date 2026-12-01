@@ -6,6 +6,8 @@ import { useUiStore } from "./ui";
 export interface ConsoleLine {
   line: string;
   stderr: boolean;
+  /** 预计算的日志级别（入队时计算一次，避免每帧重跑数千次正则） */
+  lvl?: "err" | "warn" | "normal";
 }
 
 export interface ConsoleProblem {
@@ -196,12 +198,13 @@ export const useConsoleStore = defineStore("console", {
       for (let i = 0; i < batch.length; i++) {
         const e = batch[i];
         const run = byId.get(e.id);
+        const lvl = classifyLogLevel(e.line, e.stderr);
         if (!run) {
           const slot = (this._earlyEvents[e.id] ??= { lines: [], ts: Date.now() });
-          slot.lines.push({ line: e.line, stderr: e.stderr });
+          slot.lines.push({ line: e.line, stderr: e.stderr, lvl });
           continue;
         }
-        run.lines.push({ line: e.line, stderr: e.stderr });
+        run.lines.push({ line: e.line, stderr: e.stderr, lvl });
         touched.add(run);
         // 增量就绪检测：同时检查 stdout 与 stderr（Tomcat JUL 启动成功日志走 stderr）
         if (run.status === "running" && run.readyPattern) {
@@ -238,6 +241,11 @@ export const useConsoleStore = defineStore("console", {
       this._bound = true;
       void api.onConsoleOutput((e) => {
         pendingBatch.push(e);
+        this._scheduleFlush();
+      });
+      void api.onConsoleOutputBatch((items) => {
+        if (!items?.length) return;
+        for (let i = 0; i < items.length; i++) pendingBatch.push(items[i]);
         this._scheduleFlush();
       });
       void api.onConsoleExit((e) => {

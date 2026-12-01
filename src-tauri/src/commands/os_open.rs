@@ -87,7 +87,7 @@ fn load_temp_origins(path: &std::path::Path) -> std::collections::HashMap<String
 
 fn store_temp_origins(path: &std::path::Path, map: &std::collections::HashMap<String, String>) {
     if let Ok(s) = serde_json::to_string(map) {
-        let _ = std::fs::write(path, s);
+        crate::config::atomic_write(path, s.as_bytes());
     }
 }
 

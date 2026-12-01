@@ -356,14 +356,20 @@ export const useVaultStore = defineStore("vault", {
       return rel;
     },
     async refreshParents(rel: string) {
-      // 刷新该文件所在目录及祖先链的缓存
-      const parts = rel.split("/");
-      for (let i = parts.length - 1; i >= 0; i--) {
-        const dir = parts.slice(0, i).join("/");
-        if (this.dirCache[dir] !== undefined) {
-          await this.refreshDir(dir);
+      await this.refreshDirs([rel]);
+    },
+    /** 批量按去重后的已缓存祖先目录刷新（防大量文件变更时重复刷同一祖先目录） */
+    async refreshDirs(rels: string[]) {
+      const dirs = new Set<string>();
+      for (const rel of rels) {
+        const parts = rel.split("/");
+        for (let i = parts.length - 1; i >= 0; i--) {
+          const dir = parts.slice(0, i).join("/");
+          if (this.dirCache[dir] !== undefined) dirs.add(dir);
         }
       }
+      if (!dirs.size) return;
+      await Promise.all([...dirs].map((d) => this.refreshDir(d).catch(() => undefined)));
     },
     /** 新建画布（.canvas JSON 文件）并打开画布视图 */
     async newCanvas(folder: string | null, name = t("cv.newCanvasName")) {

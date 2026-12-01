@@ -29,6 +29,10 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; 随主程序一并打包安装 easyide-cli.exe（便于外部 Agent 与 MCP 直连）
+  SetOutPath "$INSTDIR"
+  File /nonfatal "..\..\easyide-cli.exe"
+
   ; 应用级注册（使 Windows 10/11 设置 → 默认应用 可直接按应用或按后缀选择 EasyIDE）
   WriteRegStr HKCU "Software\Classes\Applications\EasyIDE.exe\shell\open\command" "" '"$INSTDIR\EasyIDE.exe" "%1"'
   WriteRegStr HKCU "Software\EasyIDE\Capabilities" "ApplicationName" "EasyIDE"
@@ -47,6 +51,8 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  Delete "$INSTDIR\easyide-cli.exe"
+
   !insertmacro EASYIDE_UNREG_EXT "java" "EasyIDE.java"
   !insertmacro EASYIDE_UNREG_EXT "pom" "EasyIDE.pom"
   !insertmacro EASYIDE_UNREG_EXT "xml" "EasyIDE.xml"

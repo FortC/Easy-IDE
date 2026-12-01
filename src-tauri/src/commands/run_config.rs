@@ -151,11 +151,16 @@ pub struct RunConfigExecResult {
 }
 
 fn vault_root(state: &State<'_, AppState>) -> Result<PathBuf, String> {
-    let guard = state.vault.lock().map_err(|e| e.to_string())?;
-    guard
-        .as_ref()
-        .map(|vc| vc.root.clone())
-        .ok_or_else(|| "尚未打开工作区".to_string())
+    state.vault_root()
+}
+
+/// 脱离 State 读取项目运行配置（供 automation 桥接与 easyide-cli 复用）
+pub(crate) fn load_configs_payload(root: &Path) -> RunConfigsPayload {
+    let f = load_file(root);
+    RunConfigsPayload {
+        selected_id: f.selected_id,
+        configs: f.configs,
+    }
 }
 
 fn configs_path(root: &Path) -> PathBuf {

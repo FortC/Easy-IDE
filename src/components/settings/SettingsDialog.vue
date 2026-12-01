@@ -184,6 +184,10 @@
           <McpSettings />
         </div>
 
+        <div v-else-if="tab === 'cli'" key="cli" class="st-pane">
+          <CliPane />
+        </div>
+
         <div v-else-if="tab === 'about'" key="about" class="st-pane">
           <AboutPane />
         </div>
@@ -200,6 +204,7 @@ import Icon from "../common/Icon.vue";
 import BaseSegmented from "../common/BaseSegmented.vue";
 import BaseTabs from "../common/BaseTabs.vue";
 import McpSettings from "./McpSettings.vue";
+import CliPane from "./CliPane.vue";
 import TemplatePane from "./TemplatePane.vue";
 import AiPane from "./AiPane.vue";
 import ToolchainPane from "./ToolchainPane.vue";
@@ -315,6 +320,7 @@ const tabItems = computed(() => [
   { key: "shortcuts", label: t("st.shortcuts") },
   { key: "appearance", label: t("st.appearance") },
   { key: "mcp", label: t("st.mcp") },
+  { key: "cli", label: t("st.cli") },
   { key: "about", label: t("st.about") },
 ]);
 

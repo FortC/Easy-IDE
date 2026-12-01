@@ -8,3 +8,5 @@ src-tauri/gen/schemas
 *.bak
 
 .easy-publish.json
+!src-tauri/src/bin/
+!src-tauri/src/bin/**

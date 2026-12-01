@@ -912,10 +912,14 @@ fn spawn_detached_with(
     (id, pid)
 }
 
-/// 逐行按字节读取管道并做 UTF-8 / ANSI(GBK) 双栈解码，绝不因非 UTF-8 字节退出读循环
+/// 逐行按字节读取管道并做 UTF-8 / ANSI(GBK) 双栈解码，绝不因非 UTF-8 字节退出读循环；
+/// 按 24ms 时间窗或 32 行批量打包为 `console-output-batch` 推送，降低高频编译/测试日志下 20-50 倍 IPC 开销。
 fn pump_pipe_lines<R: std::io::Read>(pipe: R, app: &AppHandle, id: u32, stderr: bool) {
     let mut reader = BufReader::new(pipe);
     let mut buf = Vec::with_capacity(512);
+    let mut batch: Vec<ConsoleLine> = Vec::with_capacity(32);
+    let mut last_flush = std::time::Instant::now();
+    let flush_interval = std::time::Duration::from_millis(24);
     loop {
         buf.clear();
         match reader.read_until(b'\n', &mut buf) {
@@ -925,27 +929,37 @@ fn pump_pipe_lines<R: std::io::Read>(pipe: R, app: &AppHandle, id: u32, stderr: 
                     buf.pop();
                 }
                 let line = crate::toolchain::decode_console_bytes(&buf);
-                let _ = app.emit("console-output", ConsoleLine { id, line, stderr });
+                batch.push(ConsoleLine { id, line, stderr });
+                if batch.len() >= 32 || last_flush.elapsed() >= flush_interval {
+                    let out = std::mem::take(&mut batch);
+                    last_flush = std::time::Instant::now();
+                    let _ = app.emit("console-output-batch", out);
+                }
             }
             Err(_) => break,
         }
+    }
+    if !batch.is_empty() {
+        let _ = app.emit("console-output-batch", batch);
     }
 }
 
 /// 列出当前仍在运行的命令（B1：UI 恢复用 —— 重开面板后也知道项目还活着）。
 #[tauri::command]
 pub fn agent_list_running() -> Vec<RunningProc> {
-    let guard = LIVE_PIDS.lock().unwrap_or_else(|p| p.into_inner());
-    let map = match guard.as_ref() {
-        Some(m) => m,
-        None => return Vec::new(),
+    let snapshot: Vec<(u32, u32)> = {
+        let guard = LIVE_PIDS.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some(m) => m.iter().map(|(&id, &pid)| (id, pid)).collect(),
+            None => return Vec::new(),
+        }
     };
-    let mut out: Vec<RunningProc> = map
-        .iter()
+    let mut out: Vec<RunningProc> = snapshot
+        .into_iter()
         .map(|(id, pid)| RunningProc {
-            id: *id,
-            pid: *pid,
-            alive: process_alive(*pid),
+            id,
+            pid,
+            alive: process_alive(pid),
         })
         .collect();
     // 按 cmd_id 排序，保证多次调用顺序稳定
@@ -963,7 +977,7 @@ pub struct RunningProc {
 }
 
 /// 探测进程是否存活：Windows 用 OpenProcess + GetExitCodeProcess(STILL_ACTIVE=259)，避免已退出但句柄未释放的假阳性。
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
         // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, STILL_ACTIVE = 259
@@ -1029,59 +1043,73 @@ pub struct SessionDoc {
 }
 
 #[tauri::command]
-pub fn agent_sessions_list(state: State<'_, AppState>) -> Result<Vec<SessionMeta>, String> {
-    let guard = state.vault.lock().map_err(|e| e.to_string())?;
-    let vc = guard.as_ref().ok_or("尚未打开工作区")?;
-    let dir = sessions_dir(&vc.root);
-    let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.extension().map(|x| x == "json").unwrap_or(false) {
-                if let Some(doc) = std::fs::read_to_string(&p)
-                    .ok()
-                    .and_then(|t| serde_json::from_str::<SessionDoc>(&t).ok())
-                {
-                    out.push(SessionMeta { id: doc.id, title: doc.title, updated: doc.updated });
+pub async fn agent_sessions_list(state: State<'_, AppState>) -> Result<Vec<SessionMeta>, String> {
+    let root = state.vault_root()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = sessions_dir(&root);
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().map(|x| x == "json").unwrap_or(false) {
+                    if let Some(doc) = std::fs::read_to_string(&p)
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<SessionDoc>(&t).ok())
+                    {
+                        out.push(SessionMeta { id: doc.id, title: doc.title, updated: doc.updated });
+                    }
                 }
             }
         }
-    }
-    out.sort_by(|a, b| b.updated.cmp(&a.updated));
-    out.truncate(50);
-    Ok(out)
+        out.sort_by(|a, b| b.updated.cmp(&a.updated));
+        out.truncate(50);
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("后台任务异常：{}", e))?
 }
 
 #[tauri::command]
-pub fn agent_session_load(state: State<'_, AppState>, id: String) -> Result<SessionDoc, String> {
-    let guard = state.vault.lock().map_err(|e| e.to_string())?;
-    let vc = guard.as_ref().ok_or("尚未打开工作区")?;
-    let path = sessions_dir(&vc.root).join(format!("{}.json", sanitize_id(&id)));
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取会话失败：{}", e))?;
-    serde_json::from_str(&text).map_err(|e| format!("解析会话失败：{}", e))
+pub async fn agent_session_load(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<SessionDoc, String> {
+    let root = state.vault_root()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = sessions_dir(&root).join(format!("{}.json", sanitize_id(&id)));
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("读取会话失败：{}", e))?;
+        serde_json::from_str(&text).map_err(|e| format!("解析会话失败：{}", e))
+    })
+    .await
+    .map_err(|e| format!("后台任务异常：{}", e))?
 }
 
 #[tauri::command]
-pub fn agent_session_save(
+pub async fn agent_session_save(
     state: State<'_, AppState>,
     session: SessionDoc,
 ) -> Result<(), String> {
-    let guard = state.vault.lock().map_err(|e| e.to_string())?;
-    let vc = guard.as_ref().ok_or("尚未打开工作区")?;
-    let dir = sessions_dir(&vc.root);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建会话目录失败：{}", e))?;
-    let path = dir.join(format!("{}.json", sanitize_id(&session.id)));
-    let json = serde_json::to_string_pretty(&session).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| format!("保存会话失败：{}", e))
+    let root = state.vault_root()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = sessions_dir(&root);
+        let path = dir.join(format!("{}.json", sanitize_id(&session.id)));
+        let json = serde_json::to_string_pretty(&session).map_err(|e| e.to_string())?;
+        config::atomic_write_checked(&path, json.as_bytes())
+    })
+    .await
+    .map_err(|e| format!("后台任务异常：{}", e))?
 }
 
 #[tauri::command]
-pub fn agent_session_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let guard = state.vault.lock().map_err(|e| e.to_string())?;
-    let vc = guard.as_ref().ok_or("尚未打开工作区")?;
-    let path = sessions_dir(&vc.root).join(format!("{}.json", sanitize_id(&id)));
-    let _ = std::fs::remove_file(&path);
-    Ok(())
+pub async fn agent_session_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let root = state.vault_root()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = sessions_dir(&root).join(format!("{}.json", sanitize_id(&id)));
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("后台任务异常：{}", e))?
 }
 
 fn sanitize_id(id: &str) -> String {
@@ -1108,18 +1136,19 @@ pub async fn toolchain_detect(
 
 /// 生成旧内容(磁盘) → 新内容(AI 提案) 的 unified diff 预览
 #[tauri::command]
-pub fn diff_preview(
+pub async fn diff_preview(
     state: State<'_, AppState>,
     path: String,
     new_content: String,
 ) -> Result<String, String> {
-    let guard = state.vault.lock().map_err(|e| e.to_string())?;
-    let vc = guard.as_ref().ok_or("尚未打开工作区")?;
-    let full = vc
-        .safe_join(&path)
-        .map_err(|e| format!("非法路径：{}", e))?;
-    let old = std::fs::read_to_string(&full).unwrap_or_default();
-    Ok(crate::difflib::unified_diff(&old, &new_content, &path))
+    let root = state.vault_root()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let full = crate::state::safe_join(&root, &path).map_err(|e| format!("非法路径：{}", e))?;
+        let old = std::fs::read_to_string(&full).unwrap_or_default();
+        Ok(crate::difflib::unified_diff(&old, &new_content, &path))
+    })
+    .await
+    .map_err(|e| format!("后台任务异常：{}", e))?
 }
 
 #[cfg(test)]

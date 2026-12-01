@@ -647,6 +647,7 @@ const zh: Record<string, string> = {
   "st.ai": "AI",
   "st.appearance": "外观",
   "st.mcp": "云同步 (MCP)",
+  "st.cli": "CLI 自动化",
   "st.about": "关于",
   "st.about.tagline": "本地优先的 AI 代码 IDE 桌面应用",
   "st.about.version": "版本",

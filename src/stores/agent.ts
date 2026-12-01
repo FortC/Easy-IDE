@@ -23,6 +23,11 @@ export interface ChatItem {
   tool?: { name: string; args: Record<string, string>; result: string; rejected?: boolean };
 }
 
+/** AI 流式增量帧合并缓冲（避免高频 SSE 块逐包触发 Vue 重绘与 Markdown 渲染） */
+let pendingDelta = "";
+let pendingThink = "";
+let streamFlushRaf: number | null = null;
+
 /** AI Agent 薄状态层：所有重提示词/Skill/工具循环/压缩逻辑均由 lib/agentRunner.ts 按需懒加载 */
 export const useAgentStore = defineStore("agent", {
   state: () => ({
@@ -76,41 +81,85 @@ export const useAgentStore = defineStore("agent", {
     >,
     _earlyStreamEvents: {} as Record<
       number,
-      { deltas: string[]; thinking: string[]; done?: string; error?: string }
+      { deltas: string[]; thinking: string[]; done?: string; error?: string; ts: number }
     >,
   }),
   getters: {
     contextChars: (s) => s.items.reduce((sum, it) => sum + it.content.length, 0),
   },
   actions: {
+    _flushStreamBuffers() {
+      if (streamFlushRaf !== null) {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(streamFlushRaf);
+        streamFlushRaf = null;
+      }
+      if (pendingThink) {
+        this.streamThinking += pendingThink;
+        pendingThink = "";
+      }
+      if (pendingDelta) {
+        this.streamText += pendingDelta;
+        pendingDelta = "";
+      }
+    },
+    _scheduleStreamFlush() {
+      if (streamFlushRaf !== null) return;
+      if (typeof requestAnimationFrame === "function" && !document.hidden) {
+        streamFlushRaf = requestAnimationFrame(() => {
+          streamFlushRaf = null;
+          this._flushStreamBuffers();
+        });
+      } else {
+        streamFlushRaf = window.setTimeout(() => {
+          streamFlushRaf = null;
+          this._flushStreamBuffers();
+        }, 32);
+      }
+    },
+    _pruneEarlyEvents() {
+      const now = Date.now();
+      for (const k of Object.keys(this._earlyStreamEvents)) {
+        const nid = Number(k);
+        if (now - this._earlyStreamEvents[nid].ts > 30_000) delete this._earlyStreamEvents[nid];
+      }
+    },
     bindEvents() {
       if (this._bound) return;
       this._bound = true;
       void api.onAgentDelta((e) => {
         if (e.id === this._streamId) {
-          this.streamText += e.text;
+          pendingDelta += e.text;
+          this._scheduleStreamFlush();
         } else if (!this._streamResolvers[e.id]) {
-          (this._earlyStreamEvents[e.id] ??= { deltas: [], thinking: [] }).deltas.push(e.text);
+          (this._earlyStreamEvents[e.id] ??= { deltas: [], thinking: [], ts: Date.now() }).deltas.push(
+            e.text,
+          );
         }
       });
       void api.onAgentThinking((e) => {
         if (e.id === this._streamId) {
-          this.streamThinking += e.text;
+          pendingThink += e.text;
+          this._scheduleStreamFlush();
         } else if (!this._streamResolvers[e.id]) {
-          (this._earlyStreamEvents[e.id] ??= { deltas: [], thinking: [] }).thinking.push(e.text);
+          (
+            this._earlyStreamEvents[e.id] ??= { deltas: [], thinking: [], ts: Date.now() }
+          ).thinking.push(e.text);
         }
       });
       void api.onAgentDone((e) => {
+        if (e.id === this._streamId) this._flushStreamBuffers();
         const waiter = this._streamResolvers[e.id];
         if (waiter) {
           delete this._streamResolvers[e.id];
           delete this._earlyStreamEvents[e.id];
           waiter.resolve(e.text);
         } else {
-          (this._earlyStreamEvents[e.id] ??= { deltas: [], thinking: [] }).done = e.text;
+          (this._earlyStreamEvents[e.id] ??= { deltas: [], thinking: [], ts: Date.now() }).done =
+            e.text;
         }
       });
       void api.onAgentError((e) => {
+        if (e.id === this._streamId) this._flushStreamBuffers();
         const errMsg = ("error" in e && e.error) || "AI 请求失败";
         const waiter = this._streamResolvers[e.id];
         if (waiter) {
@@ -118,7 +167,8 @@ export const useAgentStore = defineStore("agent", {
           delete this._earlyStreamEvents[e.id];
           waiter.reject(errMsg);
         } else {
-          (this._earlyStreamEvents[e.id] ??= { deltas: [], thinking: [] }).error = errMsg;
+          (this._earlyStreamEvents[e.id] ??= { deltas: [], thinking: [], ts: Date.now() }).error =
+            errMsg;
         }
       });
     },
@@ -169,6 +219,9 @@ export const useAgentStore = defineStore("agent", {
 
     async streamOnce(messages: AgentMessage[], system: string): Promise<string> {
       this.bindEvents();
+      this._pruneEarlyEvents();
+      pendingDelta = "";
+      pendingThink = "";
       const id = await api.agentChatStream(messages, system);
       this._streamId = id;
       const early = this._earlyStreamEvents[id];
@@ -245,6 +298,12 @@ export const useAgentStore = defineStore("agent", {
       this._detachTeamWait?.();
     },
     stop() {
+      pendingDelta = "";
+      pendingThink = "";
+      if (streamFlushRaf !== null) {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(streamFlushRaf);
+        streamFlushRaf = null;
+      }
       this.stopped = true;
       this.streaming = false;
       this.streamText = "";

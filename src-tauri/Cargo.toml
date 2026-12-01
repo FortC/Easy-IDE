@@ -1,13 +1,22 @@
 [package]
 name = "easyide"
-version = "0.3.1"
+version = "0.4.0"
 description = "EasyIDE - 轻量极速的 AI 代码 IDE"
 authors = ["Caoyuhao"]
 edition = "2021"
+default-run = "easyide"
 
 [lib]
 name = "easyide_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "easyide"
+path = "src/main.rs"
+
+[[bin]]
+name = "easyide-cli"
+path = "src/bin/easyide-cli.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
