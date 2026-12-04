@@ -102,7 +102,7 @@
                 <span class="sp-ln">:{{ h.line_no }}</span>
                 <span v-if="dirOf(h.path)" class="sp-sub">{{ dirOf(h.path) }}</span>
               </div>
-              <div class="sp-text" v-html="highlight(h.text)" />
+              <div class="sp-text" :class="{ 'is-comment': isCommentLine(h.text, h.path) }" v-html="highlight(h.text)" />
             </div>
           </template>
 
@@ -131,6 +131,7 @@ import Icon from "../common/Icon.vue";
 import { useUiStore } from "../../stores/ui";
 import { useEditorStore } from "../../stores/editor";
 import { iconForFile } from "../../lib/filetypes";
+import { isCommentLine } from "../../lib/commentLine";
 import { t } from "../../i18n";
 import { api } from "../../ipc/tauri";
 import type { CodeFileHit, SymbolHit, TextHit } from "../../types";
@@ -517,6 +518,14 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--font-mono);
+}
+.sp-text.is-comment {
+  background: var(--background-modifier-hover);
+  border-radius: 3px;
+  margin-left: 22px;
+  padding-left: 4px;
+  color: var(--text-faint);
+  font-style: italic;
 }
 .sp-empty {
   color: var(--text-faint);

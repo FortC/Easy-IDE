@@ -69,7 +69,7 @@
           >
             <span class="rf-badge" :class="'b-' + h.role">{{ roleLabel(h.role) }}</span>
             <span class="rf-ln">{{ h.line }}</span>
-            <span class="rf-code" v-html="highlight(h.text)" />
+            <span class="rf-code" :class="{ 'is-comment': isCommentLine(h.text, h.path) }" v-html="highlight(h.text)" />
           </button>
         </div>
       </div>
@@ -83,6 +83,7 @@ import Icon from "../common/Icon.vue";
 import { useEditorStore } from "../../stores/editor";
 import { api } from "../../ipc/tauri";
 import { iconForFile, isMarkdown } from "../../lib/filetypes";
+import { isCommentLine } from "../../lib/commentLine";
 import type { CodeSymbol, SymbolHit, TextHit } from "../../types";
 import { t } from "../../i18n";
 
@@ -153,11 +154,6 @@ function isWholeWordHit(line: string, word: string): boolean {
   return re.test(line);
 }
 
-function isCommentText(line: string): boolean {
-  const t = line.trim();
-  return t.startsWith("//") || t.startsWith("*") || t.startsWith("/*") || t.startsWith("#") || t.startsWith("<!--");
-}
-
 function classifyRole(line: string, isDefLine: boolean): UsageRole {
   if (isDefLine) return "def";
   const t = line.trim();
@@ -206,7 +202,7 @@ watch(anchor, async (word) => {
 });
 
 const visibleHits = computed(() =>
-  skipComments.value ? rawHits.value.filter((h) => h.role === "def" || !isCommentText(h.text)) : rawHits.value,
+  skipComments.value ? rawHits.value.filter((h) => h.role === "def" || !isCommentLine(h.text, h.path)) : rawHits.value,
 );
 
 const totalCount = computed(() => visibleHits.value.length);
@@ -471,6 +467,13 @@ onUnmounted(() => window.removeEventListener("emd-find-usages", onFindUsages));
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-muted);
+}
+.rf-code.is-comment {
+  background: var(--background-modifier-hover);
+  border-radius: 3px;
+  padding: 0 4px;
+  color: var(--text-faint);
+  font-style: italic;
 }
 :deep(.rf-hl) {
   background: var(--interactive-accent-hover-alt);

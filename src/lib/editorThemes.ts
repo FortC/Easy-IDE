@@ -1,9 +1,9 @@
 // 代码配色主题注册表 —— 语法高亮色值的唯一来源（UI 色值仍走 theme.css）。
 // 每套主题产出一组 --code-* CSS 变量挂到编辑器宿主元素上；
 // 高亮样式与编辑器 chrome 统一引用这些变量，切换主题 = 重设变量，零重建。
-import { EditorView } from "@codemirror/view";
-import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
-import { tags } from "@lezer/highlight";
+import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
+import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
+import { highlightTree, tagHighlighter, tags } from "@lezer/highlight";
 import type { Extension } from "@codemirror/state";
 import { t } from "../i18n";
 
@@ -283,9 +283,78 @@ export function applyCodeThemeVars(el: HTMLElement | null, theme: CodeTheme | nu
     if (v) el.style.setProperty(cssVar, v);
     else el.style.removeProperty(cssVar);
   }
-  if (theme) el.dataset.codeThemeMode = theme.mode;
-  else delete el.dataset.codeThemeMode;
+  // 注释灰底：深色用白色微透明、浅色用黑色微透明，高对比主题加深一档；半透明才不会盖住选区/当前行
+  if (theme) {
+    const bg = theme.key === "contrast" ? "rgba(255,255,255,0.13)" : theme.mode === "dark" ? "rgba(255,255,255,0.055)" : "rgba(110,119,129,0.10)";
+    el.style.setProperty("--code-comment-bg", bg);
+    el.dataset.codeThemeMode = theme.mode;
+  } else {
+    el.style.removeProperty("--code-comment-bg");
+    delete el.dataset.codeThemeMode;
+  }
 }
+
+// ---- 注释灰底：整行注释铺满整行，行尾注释只给注释段上底 ----
+const commentHighlighter = tagHighlighter([{ tag: tags.comment, class: "cm-cmt" }]);
+const commentLineDeco = Decoration.line({ class: "cm-cmt-line" });
+const commentInlineDeco = Decoration.mark({ class: "cm-cmt-inline" });
+
+function buildCommentDecos(view: EditorView): DecorationSet {
+  const { state } = view;
+  const doc = state.doc;
+  const tree = syntaxTree(state);
+  const spans: Array<[number, number]> = [];
+  for (const r of view.visibleRanges) {
+    highlightTree(
+      tree,
+      commentHighlighter,
+      (from, to) => {
+        const last = spans[spans.length - 1];
+        if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+        else spans.push([from, to]);
+      },
+      r.from,
+      r.to,
+    );
+  }
+  const ranges: Array<ReturnType<typeof commentLineDeco.range>> = [];
+  const seenLine = new Set<number>();
+  for (const [from, to] of spans) {
+    let pos = from;
+    while (pos < to) {
+      const line = doc.lineAt(pos);
+      const segFrom = Math.max(from, line.from);
+      const segTo = Math.min(to, line.to);
+      const whole =
+        doc.sliceString(line.from, segFrom).trim() === "" && doc.sliceString(segTo, line.to).trim() === "";
+      if (whole) {
+        if (!seenLine.has(line.from)) {
+          seenLine.add(line.from);
+          ranges.push(commentLineDeco.range(line.from));
+        }
+      } else if (segTo > segFrom) {
+        ranges.push(commentInlineDeco.range(segFrom, segTo));
+      }
+      pos = line.to + 1;
+    }
+  }
+  return Decoration.set(ranges, true);
+}
+
+const commentShadePlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = buildCommentDecos(view);
+    }
+    update(u: ViewUpdate) {
+      if (u.docChanged || u.viewportChanged || syntaxTree(u.startState) !== syntaxTree(u.state)) {
+        this.decorations = buildCommentDecos(u.view);
+      }
+    }
+  },
+  { decorations: (v) => v.decorations },
+);
 
 /**
  * 代码文件的编辑器扩展：chrome + 语法高亮，全部引用 --code-* 变量。
@@ -312,10 +381,15 @@ export function codeThemeExtensions(): Extension[] {
       outline: "none",
     },
     ".cm-searchMatch": { backgroundColor: "var(--code-selection)" },
+    // 注释灰底用 background-image 叠层，不抢当前行的 background-color
+    ".cm-cmt-line": {
+      backgroundImage: "linear-gradient(var(--code-comment-bg), var(--code-comment-bg))",
+    },
+    ".cm-cmt-inline": { backgroundColor: "var(--code-comment-bg)", borderRadius: "3px" },
   });
 
   const highlight = HighlightStyle.define([
-    { tag: [tags.lineComment, tags.blockComment, tags.docComment], color: "var(--code-comment)", fontStyle: "italic" },
+    { tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment], color: "var(--code-comment)", fontStyle: "italic" },
     {
       tag: [tags.keyword, tags.moduleKeyword, tags.definitionKeyword, tags.operatorKeyword, tags.modifier],
       color: "var(--code-kw)",
@@ -364,5 +438,5 @@ export function codeThemeExtensions(): Extension[] {
     { tag: tags.heading, color: "var(--code-heading)", fontWeight: "bold" },
   ]);
 
-  return [chrome, syntaxHighlighting(highlight)];
+  return [chrome, syntaxHighlighting(highlight), commentShadePlugin];
 }
