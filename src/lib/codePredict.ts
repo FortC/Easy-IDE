@@ -36,7 +36,7 @@ class GhostTextWidget extends WidgetType {
     wrap.appendChild(span);
     const kbd = document.createElement("span");
     kbd.className = "cm-ghost-tab";
-    kbd.textContent = "Tab";
+    kbd.textContent = "Tab 采纳 · Ctrl+→ 逐词";
     wrap.appendChild(kbd);
     return wrap;
   }
@@ -154,9 +154,10 @@ export function createCodePredictExtension(opts: CodePredictOpts): Extension {
     const doc = view.state.doc;
     if (doc.length < 4) return;
     const line = doc.lineAt(pos);
-    // 光标所在行后方已有大量代码时跳过自动预测（手动 Alt+\ 仍可触发）
+    // 光标所在行后方已有大量代码，或刚敲出空注释前缀（// / #）时跳过自动预测，减少误触发并节省 Token
+    const beforeOnLine = line.text.slice(0, pos - line.from).trim();
     const afterOnLine = line.text.slice(pos - line.from);
-    if (!manual && afterOnLine.trim().length > 24) return;
+    if (!manual && (afterOnLine.trim().length > 24 || /^(?:\/\/|#|\/\*+|\*|--)$/.test(beforeOnLine))) return;
 
     const prefStart = Math.max(0, pos - 3000);
     const suffEnd = Math.min(doc.length, pos + 1000);

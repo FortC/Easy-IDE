@@ -151,9 +151,11 @@ impl CodeIndexEngine {
     }
 
     /// 打开工作区时的增量校验：缓存命中且 mtime/size 一致则跳过解析；
-    /// 同时同步 files 清单（新增/删除/变更）
+    /// 脏文件超过阈值时自动启用多核并行读盘与符号提取，显著加速大仓冷启动与分支切换。
     pub fn refresh_against_disk(&mut self, root: &Path) {
         let mut disk_files = std::collections::HashSet::new();
+        let mut need_symbols: Vec<(String, std::path::PathBuf, u64, u64)> = Vec::new();
+
         for entry in walk_files(root) {
             let name = entry.file_name().to_string_lossy().to_string();
             if !is_text_file(&name) {
@@ -169,14 +171,74 @@ impl CodeIndexEngine {
             let unchanged = self.files.get(&rel).map(|f| f.mtime == mtime && f.size == size);
             let sym_unchanged = self.symbols.get(&rel).map(|f| f.mtime == mtime && f.size == size);
             if unchanged != Some(true) {
-                self.upsert_file(&rel, entry.path(), meta);
-            } else if sym_unchanged != Some(true) && extract::lang_of(&rel).is_some() {
+                self.files.insert(rel.clone(), CodeFileEntry { name, mtime, size });
+                if extract::lang_of(&rel).is_some() && size <= MAX_SYMBOL_FILE_SIZE {
+                    need_symbols.push((rel, entry.path().to_path_buf(), mtime, size));
+                } else {
+                    self.symbols.remove(&rel);
+                }
+            } else if sym_unchanged != Some(true) && extract::lang_of(&rel).is_some() && size <= MAX_SYMBOL_FILE_SIZE {
                 // 文件清单没变但符号缺失/过期（例如缓存版本升级）
-                self.upsert_file(&rel, entry.path(), meta);
+                need_symbols.push((rel, entry.path().to_path_buf(), mtime, size));
             }
         }
         self.files.retain(|k, _| disk_files.contains(k));
         self.symbols.retain(|k, _| disk_files.contains(k));
+
+        if need_symbols.is_empty() {
+            return;
+        }
+        if need_symbols.len() <= 32 {
+            for (rel, full, mtime, size) in need_symbols {
+                if let Ok(text) = std::fs::read_to_string(&full) {
+                    let syms = extract::extract(&rel, &text);
+                    self.symbols.insert(
+                        rel.clone(),
+                        FileSymbols {
+                            path: rel,
+                            mtime,
+                            size,
+                            symbols: syms,
+                        },
+                    );
+                }
+            }
+            return;
+        }
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(need_symbols.len());
+        let extracted: Vec<FileSymbols> = std::thread::scope(|s| {
+            let jobs = &need_symbols;
+            let handles: Vec<_> = (0..threads)
+                .map(|tid| {
+                    s.spawn(move || -> Vec<FileSymbols> {
+                        let mut local = Vec::new();
+                        for i in (tid..jobs.len()).step_by(threads) {
+                            let (ref rel, ref full, mtime, size) = jobs[i];
+                            if let Ok(text) = std::fs::read_to_string(full) {
+                                let syms = extract::extract(rel, &text);
+                                local.push(FileSymbols {
+                                    path: rel.clone(),
+                                    mtime,
+                                    size,
+                                    symbols: syms,
+                                });
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        for fs in extracted {
+            self.symbols.insert(fs.path.clone(), fs);
+        }
     }
 
     /// 读取并索引单个文件（清单 + 符号）；文件不可读则仅记录清单
@@ -471,7 +533,55 @@ fn fuzzy_score(name_lower: &str, q: &str) -> Option<u32> {
     None
 }
 
-/// 并行全文搜索：候选文件跨线程分片，全局命中数封顶
+/// 零分配 ASCII 大小写不敏感子串判定（needle_lower 必须已全部小写且为纯 ASCII）。
+/// 先按首字节双大小写快速扫描再比对剩余字节，避免每行 `to_lowercase()` 的海量堆分配。
+pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let end = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= end {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi)
+            && haystack[i..i + nlen].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 零分配精确字节子串判定，用于整文件快速预筛选跳过不命中文件
+#[inline]
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first = needle[0];
+    let end = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= end {
+        if haystack[i] == first && &haystack[i..i + nlen] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 并行全文搜索：候选文件跨线程分片 + 整文件字节预筛 + 零分配 ASCII 不区分大小写匹配
 pub fn parallel_text_search(
     root: &Path,
     candidates: &[String],
@@ -492,6 +602,9 @@ pub fn parallel_text_search(
     } else {
         query.to_lowercase()
     };
+    let ascii_ci = !case_sensitive && needle.is_ascii();
+    // 纯 CJK / 符号等大小写无变化的非 ASCII 查询同样可走零分配字节预筛
+    let caseless_same = !case_sensitive && !ascii_ci && query.chars().all(|c| !c.is_alphabetic() || (!c.is_uppercase() && !c.is_lowercase()));
     let total = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     // 闭包按引用共享（&AtomicUsize 是 Copy，可被多个线程闭包捕获）
@@ -512,16 +625,32 @@ pub fn parallel_text_search(
                 let needle = needle.clone();
                 s.spawn(move || -> Vec<TextHit> {
                     let mut out = Vec::new();
+                    let needle_bytes = needle.as_bytes();
                     for rel in files {
                         if stop.load(Ordering::Relaxed) {
                             break;
                         }
                         let full = root.join(rel);
                         let Ok(bytes) = std::fs::read(&full) else { continue };
+                        // 整文件快速字节预筛：99% 不命中的文件无需 UTF-8 转换与逐行切分
+                        if case_sensitive || caseless_same {
+                            if !contains_bytes(&bytes, needle_bytes) {
+                                continue;
+                            }
+                        } else if ascii_ci {
+                            if !contains_ascii_ci(&bytes, needle_bytes) {
+                                continue;
+                            }
+                        }
                         let text = String::from_utf8_lossy(&bytes);
+                        if !case_sensitive && !ascii_ci && !caseless_same && !text.to_lowercase().contains(&needle) {
+                            continue;
+                        }
                         for (i, line) in text.lines().enumerate() {
-                            let hit = if case_sensitive {
+                            let hit = if case_sensitive || caseless_same {
                                 line.contains(&needle)
+                            } else if ascii_ci {
+                                contains_ascii_ci(line.as_bytes(), needle_bytes)
                             } else {
                                 line.to_lowercase().contains(&needle)
                             };
@@ -655,12 +784,22 @@ public class UserService {
         let hits = engine.search_files("skip", 10);
         assert!(hits.is_empty());
 
-        // 全文搜索（并行线程池）
+        // 全文搜索（并行线程池：中文 + ASCII 大小写不敏感 + 大小写敏感）
         let candidates = engine.search_candidates();
         let hits = parallel_text_search(&root, &candidates, "长颈鹿", false, 100);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "src/main/notes.md");
         assert_eq!(hits[0].line_no, 1);
+
+        let ci_hits = parallel_text_search(&root, &candidates, "RESETALL", false, 100);
+        assert_eq!(ci_hits.len(), 1);
+        assert_eq!(ci_hits[0].path, "src/main/UserService.java");
+
+        let cs_miss = parallel_text_search(&root, &candidates, "RESETALL", true, 100);
+        assert!(cs_miss.is_empty());
+
+        assert!(contains_ascii_ci(b"Hello UserService!", b"userservice"));
+        assert!(!contains_ascii_ci(b"Hello World", b"userservice"));
 
         // 缓存 round-trip
         let cache = root.join("cache.json");

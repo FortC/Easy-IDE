@@ -5,7 +5,7 @@
     <div class="ag-confirm-path">{{ agent.pendingEdit.path }}</div>
     <div class="ag-confirm-thought">{{ agent.pendingEdit.description }}</div>
     <div class="ag-edit-diff">
-      <DiffView :diff="agent.pendingEdit.diff" />
+      <DiffView :diff="agent.pendingEdit.diff" :path="agent.pendingEdit.path" />
     </div>
     <div class="ag-confirm-actions">
       <button class="emd-btn emd-btn-accent" @click="agent.resolveEdit(true)">

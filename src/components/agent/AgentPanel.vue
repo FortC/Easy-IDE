@@ -324,6 +324,13 @@ function onListClick(ev: MouseEvent) {
     }
     window.dispatchEvent(new CustomEvent("emd-insert-text", { detail: code }));
     ui.notify("已插入到当前编辑器光标处", "success");
+  } else if (act === "replace") {
+    if (!editor.isOpen) {
+      ui.notify("请先打开一个文件再替换代码", "info");
+      return;
+    }
+    window.dispatchEvent(new CustomEvent("emd-replace-selection", { detail: code }));
+    ui.notify("已应用到当前选区（可 Ctrl+Z 撤销）", "success");
   }
 }
 

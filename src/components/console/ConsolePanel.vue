@@ -80,6 +80,14 @@
           </button>
         </template>
         <template v-else>
+          <button
+            v-if="problems.length > 0"
+            class="cs-tool-btn is-ai"
+            title="让 AI 汇总分析当前所有问题并给出修复方案"
+            @click="askAiFixAllProblems"
+          >
+            <Icon name="zap" :size="13" />
+          </button>
           <button class="cs-tool-btn" :title="t('cs.clear')" @click="consoleStore.clear()">
             <Icon name="eraser" :size="13" />
           </button>
@@ -164,14 +172,21 @@
         v-for="(p, i) in problems"
         :key="i"
         class="cs-problem"
-        :class="{ 'is-clickable': !!p.file }"
+        :class="{ 'is-clickable': !!p.file, 'is-err': p.severity !== 'warn' }"
         @click="onProblemClick(p)"
       >
         <Icon name="alert-triangle" :size="12" class="cs-problem-icon" />
         <span v-if="p.loc" class="cs-problem-loc">{{ p.loc }}</span>
         <span class="cs-problem-msg">{{ p.msg }}</span>
         <button
-          class="cs-problem-copy"
+          class="cs-problem-act is-ai"
+          title="让 AI 诊断并修复此问题"
+          @click.stop="askAiAboutProblem(p)"
+        >
+          <Icon name="zap" :size="11" />
+        </button>
+        <button
+          class="cs-problem-act"
           :title="t('c.copy')"
           @click.stop="copyText(p.loc ? `${p.loc} ${p.msg}` : p.msg, 1)"
         >
@@ -578,6 +593,30 @@ async function askAiAboutError(customSnippet?: string) {
   await agent.run(`请帮我分析以下控制台报错原因并给出具体修复方案：\n\`\`\`\n${clipped}\n\`\`\``);
 }
 
+async function askAiAboutProblem(p: ConsoleProblem) {
+  const { useAgentStore } = await import("../../stores/agent");
+  const agent = useAgentStore();
+  agent.openPanel();
+  const where = p.file ? `${toRelFile(p.file)}${p.line ? `:${p.line}` : ""}` : p.loc;
+  const tail = consoleStore.tail.slice(-1600);
+  const prompt = where
+    ? `请帮我定位并修复以下编译/运行问题：\n- 位置：${where}\n- 信息：${p.msg}\n\n最近控制台片段：\n\`\`\`\n${tail}\n\`\`\``
+    : `请帮我分析以下报错并给出修复方案：\n- 信息：${p.msg}\n\n最近控制台片段：\n\`\`\`\n${tail}\n\`\`\``;
+  await agent.run(prompt);
+}
+
+async function askAiFixAllProblems() {
+  if (!problems.value.length) return;
+  const summary = problems.value
+    .slice(0, 20)
+    .map((p, idx) => `${idx + 1}. ${p.loc ? `[${p.loc}] ` : ""}${p.msg}`)
+    .join("\n");
+  const { useAgentStore } = await import("../../stores/agent");
+  const agent = useAgentStore();
+  agent.openPanel();
+  await agent.run(`当前控制台共有 ${problems.value.length} 条诊断问题，请帮我按根因归类并逐一给出具体修复方案：\n\n${summary}`);
+}
+
 function onVpKeyDown(e: KeyboardEvent) {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
     e.preventDefault();
@@ -789,6 +828,9 @@ watch(
   flex-shrink: 0;
   margin-top: 2px;
 }
+.cs-problem.is-err .cs-problem-icon {
+  color: var(--text-error);
+}
 .cs-problem.is-clickable {
   cursor: pointer;
 }
@@ -804,7 +846,7 @@ watch(
   color: var(--text-normal);
   word-break: break-word;
 }
-.cs-problem-copy {
+.cs-problem-act {
   opacity: 0;
   width: 20px;
   height: 20px;
@@ -814,23 +856,29 @@ watch(
   border-radius: var(--radius-s);
   color: var(--text-muted);
   flex-shrink: 0;
-  transition: opacity var(--anim-hover), background var(--anim-hover), transform var(--anim-press);
+  transition: opacity var(--anim-hover), background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
 }
-.cs-problem:hover .cs-problem-copy {
+.cs-problem-act.is-ai {
+  color: var(--text-accent);
+}
+.cs-problem:hover .cs-problem-act {
   opacity: 1;
 }
-.cs-problem-copy:hover {
+.cs-problem-act:hover {
   background: var(--background-primary);
   color: var(--text-normal);
 }
-.cs-problem-copy:active {
+.cs-problem-act.is-ai:hover {
+  color: var(--text-accent-hover);
+}
+.cs-problem-act:active {
   transform: scale(0.92);
 }
 @media (hover: none) {
-  .cs-problem-copy {
+  .cs-problem-act {
     opacity: 1;
   }
-  .cs-problem-copy:active {
+  .cs-problem-act:active {
     transform: none;
   }
 }
@@ -1019,9 +1067,11 @@ watch(
 }
 .cs-line.is-err {
   color: var(--text-error);
+  background: var(--cs-err-bg);
 }
 .cs-line.is-warn {
   color: var(--text-warning);
+  background: var(--cs-warn-bg);
 }
 .cs-link {
   color: var(--link-color);

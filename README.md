@@ -66,7 +66,7 @@ MCP 客户端配置示例（Claude Code / Codex / Cursor / Antigravity）：
 
 ## 安装 / Install
 
-- **Windows 安装包（推荐）**：下载 `EasyIDE_0.4.1_x64-setup.exe`（中文向导、当前用户安装免管理员、自动注册右键菜单，内置 `easyide-cli.exe` 与灰度增量自动更新）。
+- **Windows 安装包（推荐）**：下载 `EasyIDE_0.5.0_x64-setup.exe`（中文向导、当前用户安装免管理员、自动注册右键菜单，内置 `easyide-cli.exe` 与灰度增量自动更新）。
   - 官网直链：[https://www.clblog.online/dl/v1/installer/easy-ide/windows-x64/latest](https://www.clblog.online/dl/v1/installer/easy-ide/windows-x64/latest)
   - GitHub Releases：[https://github.com/FortC/Easy-IDE/releases](https://github.com/FortC/Easy-IDE/releases)
 - **便携免安装版**：从 release 产物直接运行 `EasyIDE.exe`。

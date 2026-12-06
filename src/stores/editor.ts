@@ -2,6 +2,7 @@ import { defineStore } from "pinia";
 import { api } from "../ipc/tauri";
 import type { EditMode } from "../types";
 import { useVaultStore } from "./vault";
+import { useUiStore } from "./ui";
 
 /** 每个标签的文档状态 */
 interface DocState {
@@ -17,6 +18,7 @@ interface DocState {
 /** 会话恢复上限：防止历史项目一次拉起过多标签 */
 const MAX_SESSION_TABS = 12;
 const DECODE_PROPS_KEY = "easyide-decode-props";
+const CODE_WRAP_KEY = "easyide-code-wrap";
 
 function loadDecodeProps(): boolean {
   try {
@@ -24,6 +26,14 @@ function loadDecodeProps(): boolean {
     return v === null ? true : v === "1";
   } catch {
     return true;
+  }
+}
+
+function loadCodeWrap(): boolean {
+  try {
+    return localStorage.getItem(CODE_WRAP_KEY) === "1";
+  } catch {
+    return false;
   }
 }
 
@@ -68,6 +78,8 @@ export const useEditorStore = defineStore("editor", {
     saving: false,
     /** .properties 文件是否将 \uXXXX 转义实时显示为可读中文（默认开启） */
     decodePropsUnicode: loadDecodeProps(),
+    /** 代码文件是否开启自动软折行（适合查看长连接串/长 SQL/长日志，默认关闭） */
+    codeWordWrap: loadCodeWrap(),
     /** 每次切换活动文档递增，供编辑器组件感知"切换文件" */
     openToken: 0,
     /** 切换后跳转目标：定位到某行/锚点 */
@@ -181,6 +193,14 @@ export const useEditorStore = defineStore("editor", {
       this.decodePropsUnicode = !this.decodePropsUnicode;
       try {
         localStorage.setItem(DECODE_PROPS_KEY, this.decodePropsUnicode ? "1" : "0");
+      } catch {
+        /* 忽略 */
+      }
+    },
+    toggleCodeWordWrap() {
+      this.codeWordWrap = !this.codeWordWrap;
+      try {
+        localStorage.setItem(CODE_WRAP_KEY, this.codeWordWrap ? "1" : "0");
       } catch {
         /* 忽略 */
       }
@@ -408,7 +428,6 @@ export const useEditorStore = defineStore("editor", {
               }
             }
           } catch (e) {
-            const { useUiStore } = await import("./ui");
             useUiStore().notify(`保存失败：${String(e)}`, "error");
           } finally {
             _savingCount = Math.max(0, _savingCount - 1);

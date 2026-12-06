@@ -2,6 +2,7 @@
 import { useSettingsStore } from "../stores/settings";
 import { useVaultStore } from "../stores/vault";
 import { useEditorStore } from "../stores/editor";
+import { useUiStore } from "../stores/ui";
 import { formatDailyName } from "./daily";
 import { applyTemplateVars, listTemplates } from "./template";
 import { addTagToContent } from "./tags";
@@ -48,10 +49,7 @@ export async function openDailyNote(date = new Date()) {
 
 /** IDEA Shift+F10 / Shift+F9：运行或调试当前选中的运行配置 */
 export async function runOrDebugCurrent(mode: "run" | "debug") {
-  const [{ useRunConfigStore }, { useUiStore }] = await Promise.all([
-    import("../stores/runConfigs"),
-    import("../stores/ui"),
-  ]);
+  const { useRunConfigStore } = await import("../stores/runConfigs");
   const rc = useRunConfigStore();
   const ui = useUiStore();
   if (!rc.loaded) await rc.load();

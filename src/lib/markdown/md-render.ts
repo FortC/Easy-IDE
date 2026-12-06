@@ -130,7 +130,8 @@ md.renderer.rules.fence = (tokens, idx) => {
     `<div class="md-code-bar">${langSpan}` +
     `<div class="md-code-ops">` +
     `<button type="button" class="md-code-act" data-code-action="copy">复制</button>` +
-    `<button type="button" class="md-code-act md-code-ins" data-code-action="insert">插入</button>` +
+    `<button type="button" class="md-code-act md-code-ins" data-code-action="insert" title="在当前光标位置插入">插入</button>` +
+    `<button type="button" class="md-code-act md-code-ins" data-code-action="replace" title="替换当前选区（支持 Ctrl+Z 撤销）">替换选区</button>` +
     `</div></div>` +
     `<pre><code${info ? ` class="language-${escAttr(info)}"` : ""}>${code}</code></pre></div>`
   );

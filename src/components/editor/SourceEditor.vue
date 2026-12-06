@@ -1,17 +1,35 @@
 <template>
   <div ref="wrapEl" class="se-wrap">
     <div ref="host" class="cm-host" :class="{ 'is-code': !isMd }" @contextmenu="onCodeContextMenu" />
-    <!-- 选中文本时浮动的 AI 入口 -->
-    <button
+    <!-- 选中文本时浮动的 AI 快捷动作条（单一入口：点击均导向右侧 AI 面板，不弹出独立对话窗） -->
+    <div
       v-show="aiBtn.visible"
-      class="se-ai-btn"
+      class="se-ai-bar"
       :style="{ left: aiBtn.x + 'px', top: aiBtn.y + 'px' }"
-      :title="t('se.askAi')"
       @mousedown.prevent
-      @click="askAi"
     >
-      AI
-    </button>
+      <template v-if="!isMd">
+        <button class="se-ai-act" title="让 AI 解读选中代码逻辑与风险" @click="runSelAi('explain')">
+          解读
+        </button>
+        <button class="se-ai-act" title="让 AI 给出重构与性能优化建议" @click="runSelAi('refactor')">
+          重构
+        </button>
+        <button class="se-ai-act" title="让 AI 为选中代码补全清晰中文注释" @click="runSelAi('comment')">
+          注释
+        </button>
+        <span class="se-ai-sep" />
+      </template>
+      <template v-else>
+        <button class="se-ai-act" title="让 AI 润色优化选中文字" @click="runSelAi('polish')">
+          润色
+        </button>
+        <span class="se-ai-sep" />
+      </template>
+      <button class="se-ai-act is-primary" :title="t('se.askAi')" @click="askAi">
+        问 AI
+      </button>
+    </div>
 
     <!-- Alt/Ctrl+点击同名多命中时的定义选择器 -->
     <div
@@ -95,6 +113,7 @@ import { useEditorStore } from "../../stores/editor";
 import { useAgentStore } from "../../stores/agent";
 import { useSettingsStore } from "../../stores/settings";
 import { useVaultStore } from "../../stores/vault";
+import { useUiStore } from "../../stores/ui";
 import DropdownMenu, { type DropItem } from "../common/DropdownMenu.vue";
 import { codeLangOf, isMarkdown } from "../../lib/filetypes";
 import { t, tf } from "../../i18n";
@@ -107,6 +126,7 @@ const editor = useEditorStore();
 const agentStore = useAgentStore();
 const settings = useSettingsStore();
 const vault = useVaultStore();
+const uiStore = useUiStore();
 let view: EditorView | null = null;
 /** 选区同步函数的转发引用（makeState 的 updateListener 需要提前访问） */
 let syncSelectionRef: (() => void) | null = null;
@@ -131,6 +151,8 @@ const ideaKeymapComp = new Compartment();
 const vcsComp = new Compartment();
 /** 行书签槽与书签行微高亮（按需懒加载，零首屏占用） */
 const bmComp = new Compartment();
+/** 软折行舱：md 恒开，代码文件按 editor.codeWordWrap 动态切换零重建 */
+const wrapComp = new Compartment();
 let blameEnabled = false;
 
 /** 代码编辑器右键菜单状态 */
@@ -197,14 +219,11 @@ async function onCtxSelect(key: string) {
       },
       findUsages: () => {
         if (ctxMenu.word) {
-          void import("../../stores/ui").then(({ useUiStore }) => {
-            const ui = useUiStore();
-            ui.rightVisible = true;
-            ui.setRightTab("refs");
-            setTimeout(() => {
-              window.dispatchEvent(new CustomEvent("emd-find-usages", { detail: ctxMenu.word }));
-            }, 60);
-          });
+          uiStore.rightVisible = true;
+          uiStore.setRightTab("refs");
+          setTimeout(() => {
+            window.dispatchEvent(new CustomEvent("emd-find-usages", { detail: ctxMenu.word }));
+          }, 60);
         } else {
           findUsagesAtCursor(v);
         }
@@ -311,8 +330,9 @@ function updateAiButton() {
     aiBtn.visible = false;
     return;
   }
-  aiBtn.x = Math.min(Math.max(coords.left - rect.left, 8), (rect.width || 400) - 60);
-  aiBtn.y = Math.max(coords.top - rect.top - 32, 6);
+  const barW = isMd.value ? 120 : 216;
+  aiBtn.x = Math.min(Math.max(coords.left - rect.left, 8), Math.max(8, (rect.width || 400) - barW));
+  aiBtn.y = Math.max(coords.top - rect.top - 34, 6);
   aiBtn.visible = true;
 }
 
@@ -320,6 +340,19 @@ function askAi() {
   aiBtn.visible = false;
   // 导向 AI 面板；选区上下文已由 syncSelection 挂载，直接问即可
   agentStore.openPanel();
+  setTimeout(() => window.dispatchEvent(new CustomEvent("emd-focus-ai-input")), 60);
+}
+
+function runSelAi(kind: "explain" | "refactor" | "comment" | "polish") {
+  aiBtn.visible = false;
+  const prompts: Record<typeof kind, string> = {
+    explain: "请简明解读选中的这段代码逻辑、关键依赖与潜在风险。",
+    refactor: "请审查选中的这段代码，指出可读性、健壮性或性能问题，并给出可直接应用的重构版本。",
+    comment: "请为选中的这段代码补充清晰、简洁的中文文档注释与关键逻辑注释，不要改动原有业务逻辑。",
+    polish: "请润色选中的这段文字，使其更精炼清晰，保留原意并直接给出改写结果。",
+  };
+  agentStore.openPanel();
+  void agentStore.run(prompts[kind]);
 }
 
 // ---------- 格式动作（按需懒加载 mdFormat.ts，移出首屏 JS） ----------
@@ -723,6 +756,7 @@ function makeState(): EditorState {
               key: "Mod-i",
               run: () => {
                 agentStore.openPanel();
+                setTimeout(() => window.dispatchEvent(new CustomEvent("emd-focus-ai-input")), 60);
                 return true;
               },
             },
@@ -740,6 +774,7 @@ function makeState(): EditorState {
     ideaKeymapComp.of([]),
     vcsComp.of([]),
     bmComp.of([]),
+    wrapComp.of(md || editor.codeWordWrap ? [EditorView.lineWrapping] : []),
     EditorView.updateListener.of((u) => {
       if (u.docChanged && !syncing) {
         scheduleDocSync();
@@ -749,10 +784,8 @@ function makeState(): EditorState {
       }
     }),
   ];
-  if (md) {
-    exts.push(EditorView.lineWrapping);
-  } else {
-    // 代码文件：行号 + 折叠 + 括号匹配 + 自动补括号 + 活动行号高亮；不折行（横向滚动）
+  if (!md) {
+    // 代码文件：行号 + 折叠 + 括号匹配 + 自动补括号 + 活动行号高亮；折行由 wrapComp 控制
     exts.push(
       lineNumbers(),
       foldGutter(),
@@ -810,16 +843,13 @@ function findUsagesAtCursor(v: EditorView): boolean {
   const pos = v.state.selection.main.head;
   const line = v.state.doc.lineAt(pos);
   const word = wordAtPos(line.text, pos - line.from);
-  void import("../../stores/ui").then(({ useUiStore }) => {
-    const ui = useUiStore();
-    ui.rightVisible = true;
-    ui.setRightTab("refs");
-    if (word) {
-      setTimeout(() => {
-        window.dispatchEvent(new CustomEvent("emd-find-usages", { detail: word }));
-      }, 60);
-    }
-  });
+  uiStore.rightVisible = true;
+  uiStore.setRightTab("refs");
+  if (word) {
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent("emd-find-usages", { detail: word }));
+    }, 60);
+  }
   return true;
 }
 
@@ -989,6 +1019,7 @@ onMounted(() => {
     if (!view || !view.hasFocus || isMd.value) return;
     e.preventDefault();
     agentStore.openPanel();
+    setTimeout(() => window.dispatchEvent(new CustomEvent("emd-focus-ai-input")), 60);
   };
   window.addEventListener("keydown", onAskAi);
   // Alt/Ctrl+点击后的消歧：↑↓ 移动、Enter 确认、Esc 关闭、数字键直选（≤9 项）
@@ -1182,6 +1213,15 @@ watch(
   },
 );
 
+// 代码文件自动折行开关即时重配（零重建）
+watch(
+  () => editor.codeWordWrap,
+  (on) => {
+    if (!view || isMd.value) return;
+    view.dispatch({ effects: wrapComp.reconfigure(on ? [EditorView.lineWrapping] : []) });
+  },
+);
+
 // 外部写入（属性面板 / 模板插入 / 外部 Agent 与 CLI 修改磁盘后自动热同步）→ 增量同步到编辑器
 // 关键防串写：仅在 boundDocPath === editor.activePath 时同步，且必须置 syncing = true，
 // 并使用最小前后缀差异区间替换，避免全量替换导致视口跳回顶部或丢失光标位置。
@@ -1242,21 +1282,53 @@ watch(
   width: 100%;
   min-height: 0;
 }
-.se-ai-btn {
+.se-ai-bar {
   position: absolute;
   z-index: 30;
-  height: 22px;
-  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-m);
+  background: var(--background-secondary);
+  box-shadow: var(--shadow-l1);
+  animation: gd-in var(--anim-enter);
+}
+.se-ai-act {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--radius-s);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-normal);
+  white-space: nowrap;
+  transition: background var(--anim-hover), color var(--anim-hover), transform var(--anim-press);
+}
+.se-ai-act:hover {
+  background: var(--background-modifier-hover);
+}
+.se-ai-act.is-primary {
   background: var(--interactive-accent);
   color: var(--text-on-accent);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  box-shadow: var(--shadow-l1);
+  font-weight: 600;
 }
-.se-ai-btn:hover {
+.se-ai-act.is-primary:hover {
   background: var(--interactive-accent-hover);
+}
+.se-ai-act:active {
+  transform: scale(0.96);
+}
+@media (hover: none) {
+  .se-ai-act:active {
+    transform: none;
+  }
+}
+.se-ai-sep {
+  width: 1px;
+  height: 12px;
+  margin: 0 2px;
+  background: var(--background-modifier-border);
 }
 /* 行内幽灵代码预测样式 */
 :deep(.cm-ghost-wrap) {
@@ -1283,15 +1355,7 @@ watch(
   line-height: 14px;
   vertical-align: middle;
 }
-/* 高频交互必须给按压反馈；scoped 组件要自己写（anim.css 全局选择器命不中） */
-.se-ai-btn:active {
-  transform: scale(0.96);
-}
-@media (hover: none) {
-  .se-ai-btn:active {
-    transform: none;
-  }
-}
+
 
 /* ---- Alt+点击跳定义：选择器 ---- */
 .gd-pick {

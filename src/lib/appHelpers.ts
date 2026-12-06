@@ -264,6 +264,11 @@ export async function execEditorMenuAction(key: string): Promise<void> {
     ui.notify(t("fe.copied"), "success");
     return;
   }
+  if (key === "toggleWrap") {
+    editor.toggleCodeWordWrap();
+    ui.notify(editor.codeWordWrap ? "已开启代码自动折行" : "已关闭代码自动折行", "info");
+    return;
+  }
   if (key === "aisum") {
     if (!editor.isOpen) return;
     agentStore.openPanel();
@@ -309,6 +314,14 @@ export function buildEditorMenuItems(isOpen: boolean, isMd: boolean): DropItem[]
       { key: "copyRel", label: t("fe.copyRel"), icon: "copy" },
       { key: "copyAbs", label: t("fe.copyAbs"), icon: "link" },
     );
+  }
+  if (isOpen && !isMd) {
+    const editor = useEditorStore();
+    items.push({
+      key: "toggleWrap",
+      label: editor.codeWordWrap ? "关闭自动折行" : "开启自动折行",
+      icon: "sliders",
+    });
   }
   if (isMd) {
     items.push(

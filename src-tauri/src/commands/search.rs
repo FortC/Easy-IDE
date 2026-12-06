@@ -96,9 +96,11 @@ pub async fn search_content(
         .map_err(|e| format!("后台任务异常：{}", e))
 }
 
-/// 逐文件扫描命中行（后台线程执行）：跳过超大文件，命中数封顶 300
+/// 逐文件扫描命中行（后台线程执行）：整文件快筛 + 零分配 ASCII 大小写不敏感匹配，命中数封顶 300
 fn scan_content(root: &std::path::Path, notes: &[(String, String)], q: &str) -> Vec<ContentHit> {
     let mut hits: Vec<ContentHit> = Vec::new();
+    let ascii_ci = q.is_ascii();
+    let q_bytes = q.as_bytes();
     'outer: for (path, title) in notes {
         let full = root.join(path);
         let Ok(meta) = std::fs::metadata(&full) else { continue };
@@ -106,8 +108,20 @@ fn scan_content(root: &std::path::Path, notes: &[(String, String)], q: &str) -> 
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&full) else { continue };
+        if ascii_ci {
+            if !crate::code_index::engine::contains_ascii_ci(text.as_bytes(), q_bytes) {
+                continue;
+            }
+        } else if !text.to_lowercase().contains(q) {
+            continue;
+        }
         for (i, line) in text.lines().enumerate() {
-            if line.to_lowercase().contains(q) {
+            let matched = if ascii_ci {
+                crate::code_index::engine::contains_ascii_ci(line.as_bytes(), q_bytes)
+            } else {
+                line.to_lowercase().contains(q)
+            };
+            if matched {
                 let trimmed = line.trim();
                 let text_out: String = if trimmed.chars().count() > 200 {
                     trimmed.chars().take(200).collect()

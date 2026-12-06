@@ -15,6 +15,7 @@ export interface ConsoleProblem {
   loc: string;
   file?: string;
   line?: number;
+  severity?: "error" | "warn";
 }
 
 /**
@@ -98,13 +99,48 @@ function parseProblemLine(raw: string): ConsoleProblem | null {
   const text = raw.trim();
   if (!text) return null;
   // Maven: [ERROR] /path/File.java:[12,5] msg
-  const mvn = text.match(/\[(?:ERROR|WARNING)\]\s+(.+?):\[(\d+),(\d+)\]\s+(.*)$/);
+  const mvn = text.match(/\[(ERROR|WARNING)\]\s+(.+?):\[(\d+),(\d+)\]\s+(.*)$/);
   if (mvn) {
     return {
-      loc: `${mvn[1].split(/[\\/]/).pop()}:${mvn[2]}`,
-      msg: mvn[4].trim(),
-      file: mvn[1].trim(),
-      line: Number(mvn[2]),
+      loc: `${mvn[2].split(/[\\/]/).pop()}:${mvn[3]}`,
+      msg: mvn[5].trim(),
+      file: mvn[2].trim(),
+      line: Number(mvn[3]),
+      severity: mvn[1] === "WARNING" ? "warn" : "error",
+    };
+  }
+  // TypeScript / vue-tsc: src/foo.ts(12,5): error TS2345: msg 或 src/foo.ts:12:5 - error TS2345: msg
+  const tsc = text.match(/^(.+?\.(?:ts|tsx|vue|js|jsx))(?:\((\d+),\d+\)|:(\d+):\d+)\s*(?::|-)\s*(error|warning)\s*(.*)$/i);
+  if (tsc) {
+    const ln = Number(tsc[2] || tsc[3]);
+    return {
+      loc: `${tsc[1].split(/[\\/]/).pop()}:${ln}`,
+      msg: tsc[5].trim(),
+      file: tsc[1].trim(),
+      line: ln,
+      severity: tsc[4].toLowerCase() === "warning" ? "warn" : "error",
+    };
+  }
+  // Rust / cargo: --> src/main.rs:42:10
+  const rustLoc = text.match(/^-->\s+(.+?\.rs):(\d+):(\d+)/);
+  if (rustLoc) {
+    return {
+      loc: `${rustLoc[1].split(/[\\/]/).pop()}:${rustLoc[2]}`,
+      msg: `Rust 诊断位置 ${rustLoc[1]}:${rustLoc[2]}:${rustLoc[3]}`,
+      file: rustLoc[1].trim(),
+      line: Number(rustLoc[2]),
+      severity: "error",
+    };
+  }
+  // Python Traceback: File "app.py", line 18, in fn
+  const pyLoc = text.match(/^File\s+"(.+?\.py)",\s+line\s+(\d+)(?:,\s+(.*))?$/);
+  if (pyLoc) {
+    return {
+      loc: `${pyLoc[1].split(/[\\/]/).pop()}:${pyLoc[2]}`,
+      msg: pyLoc[3] ? `Python 堆栈 ${pyLoc[3]}` : "Python 异常位置",
+      file: pyLoc[1].trim(),
+      line: Number(pyLoc[2]),
+      severity: "error",
     };
   }
   // Gradle / javac: /path/File.java:12: error: msg
@@ -115,17 +151,19 @@ function parseProblemLine(raw: string): ConsoleProblem | null {
       msg: gradle[4].trim(),
       file: gradle[1].trim(),
       line: Number(gradle[2]),
+      severity: gradle[3]?.toLowerCase() === "warning" ? "warn" : "error",
     };
   }
-  // Java 异常 / 严重日志 / 构建失败（不把每条 `at ...` 堆栈帧都刷进问题列表，只抓异常头行）
+  // Java / Rust / Node 通用异常与构建失败头行
   if (
-    /^(?:严重|SEVERE|FATAL)\s*[:：]|\[(?:ERROR|FATAL)\]|\bBUILD FAILURE\b|^(?:[\w.$]+(?:Exception|Error))(?::|\s|$)|^Caused by:/i.test(
+    /^(?:严重|SEVERE|FATAL)\s*[:：]|\[(?:ERROR|FATAL)\]|\bBUILD FAILURE\b|^error\[E\d+\]:|^(?:[\w.$]+(?:Exception|Error))(?::|\s|$)|^Caused by:/i.test(
       text,
     )
   ) {
     return {
       loc: "",
       msg: text.replace(/^\[?(?:ERROR|WARNING|FATAL|SEVERE|严重)\]?[:：\s]*/i, "").slice(0, 220),
+      severity: "error",
     };
   }
   return null;
@@ -155,6 +193,13 @@ export const useConsoleStore = defineStore("console", {
     starting: (s) => s.runs.filter((r) => r.status === "running"),
     /** 已就绪的长驻进程 */
     ready: (s) => s.runs.filter((r) => r.status === "ready"),
+    /** 全部已捕获的问题总数（供状态栏快捷徽标使用） */
+    problemCount(): number {
+      void this.rev;
+      let total = 0;
+      for (const r of this.runs) total += r.problems.length;
+      return total;
+    },
     /** 最近一次运行的末尾输出（修复报错场景用） */
     tail(): string {
       void this.rev;

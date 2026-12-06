@@ -316,7 +316,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import Icon from "../common/Icon.vue";
 import { useAgentStore } from "../../stores/agent";
 import { useUiStore } from "../../stores/ui";
@@ -422,11 +422,14 @@ interface SlashItem {
   tagClass: string;
   desc: string;
   icon: string;
-  builtin?: "compact" | "new" | "skills" | "file" | "image" | "model";
+  builtin?: "compact" | "new" | "skills" | "file" | "image" | "model" | "review" | "errors" | "explain";
   skill?: SkillMeta;
 }
 
 const BUILTIN_CMDS: SlashItem[] = [
+  { key: "b:review", cmd: "review", tag: "AI", tagClass: "is-proj", desc: "拉取当前 Git/SVN 未提交变更，让 AI 深度审查", icon: "git-branch", builtin: "review" },
+  { key: "b:errors", cmd: "errors", tag: "AI", tagClass: "is-proj", desc: "汇总当前控制台报错与问题，让 AI 定位修复", icon: "alert-triangle", builtin: "errors" },
+  { key: "b:explain", cmd: "explain", tag: "AI", tagClass: "is-proj", desc: "解读当前打开文件或选中代码的核心逻辑", icon: "book", builtin: "explain" },
   { key: "b:compact", cmd: "compact", tag: "内置", tagClass: "is-sys", desc: "压缩当前长对话上下文，释放空间继续长轮次", icon: "minimize-2", builtin: "compact" },
   { key: "b:skills", cmd: "skills", tag: "内置", tagClass: "is-sys", desc: "浏览并按来源筛选项目与本机全部 Skill", icon: "zap", builtin: "skills" },
   { key: "b:file", cmd: "file", tag: "内置", tagClass: "is-sys", desc: "附加工作区代码或文档文件到上下文", icon: "file-plus", builtin: "file" },
@@ -721,7 +724,82 @@ function applySlashItem(item: SlashItem) {
     case "model":
       emit("open-engine");
       break;
+    case "review":
+      void runSlashReview();
+      break;
+    case "errors":
+      void runSlashErrors();
+      break;
+    case "explain":
+      void runSlashExplain();
+      break;
   }
+}
+
+async function runSlashReview() {
+  if (agent.streaming) return;
+  try {
+    const st = await api.vcsStatus(vault.vcsPreferred || null);
+    const list = st.files.filter((f) => f.path !== ".easyide" && !f.path.startsWith(".easyide/"));
+    if (!list.length) {
+      ui.notify("当前工作区没有未提交的变更", "info");
+      return;
+    }
+    const summary = list.slice(0, 25).map((f) => `${f.status} ${f.path}`).join("\n");
+    const diffs = await Promise.all(
+      list
+        .filter((f) => f.status !== "?")
+        .slice(0, 6)
+        .map(async (f) => {
+          try {
+            const d = await api.vcsDiff(f.path, vault.vcsPreferred || null);
+            return d ? `### ${f.path}\n${d.slice(0, 1200)}` : "";
+          } catch {
+            return "";
+          }
+        }),
+    );
+    const diffText = diffs.filter(Boolean).join("\n\n").slice(0, 6000);
+    await agent.run(
+      diffText
+        ? `请审查当前工作区的未提交变更，按「潜在 Bug / 边界与安全 / 性能与可读性 / 修改建议」输出简洁审查报告：\n\n变更文件：\n${summary}\n\n\`\`\`diff\n${diffText}\n\`\`\``
+        : `请审查当前工作区待提交的变更文件并提示风险：\n\n${summary}`,
+    );
+  } catch (e) {
+    ui.notify(`读取版本控制变更失败：${e}`, "error");
+  }
+}
+
+async function runSlashErrors() {
+  if (agent.streaming) return;
+  const probs = consoleStore.runs.flatMap((r) => r.problems);
+  const tail = consoleStore.tail.trim();
+  if (!probs.length && !tail) {
+    ui.notify("当前控制台暂无报错或输出记录", "info");
+    return;
+  }
+  const listStr = probs
+    .slice(0, 16)
+    .map((p, i) => `${i + 1}. ${p.loc ? `[${p.loc}] ` : ""}${p.msg}`)
+    .join("\n");
+  const prompt = listStr
+    ? `请帮我定位并修复当前控制台的 ${probs.length} 条问题：\n\n${listStr}\n\n最近控制台尾部日志：\n\`\`\`\n${tail.slice(-2000)}\n\`\`\``
+    : `请帮我分析以下控制台日志中的报错原因并给出具体修复方案：\n\`\`\`\n${tail.slice(-3000)}\n\`\`\``;
+  await agent.run(prompt);
+}
+
+async function runSlashExplain() {
+  if (agent.streaming) return;
+  if (agent.contextSelection) {
+    await agent.run("请简明解读选中的这段代码逻辑、关键依赖与潜在风险。");
+    return;
+  }
+  if (!editor.activePath) {
+    ui.notify("请先打开需要解读的文件", "info");
+    return;
+  }
+  const name = editor.activePath.split("/").pop() || editor.activePath;
+  await agent.run(`请解读当前打开的文件 \`${editor.activePath}\`（${name}）的核心职责、关键数据流与潜在改进点。`);
 }
 
 function applyFileItem(f: { name: string; path: string; kind: "code" | "note" }, ev?: MouseEvent) {
@@ -931,9 +1009,18 @@ watch(
   () => void loadSkillList(true),
 );
 
+function onFocusAiInput() {
+  void nextTick(() => inputEl.value?.focus());
+}
+
 onMounted(() => {
   drainQueuedFiles();
   void loadSkillList();
+  window.addEventListener("emd-focus-ai-input", onFocusAiInput);
+});
+
+onUnmounted(() => {
+  window.removeEventListener("emd-focus-ai-input", onFocusAiInput);
 });
 </script>
 

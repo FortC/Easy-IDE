@@ -420,11 +420,20 @@
           <button
             class="emd-btn emd-btn-sm"
             :disabled="busy || aiDrafting || files.length === 0"
-            title="让 AI 根据当前变更文件自动起草提交说明"
+            title="让 AI 阅读当前真实 Diff 自动起草精准提交说明"
             @click="aiDraftCommitMsg"
           >
             <Icon name="zap" :size="11" />
             {{ aiDrafting ? "生成中…" : "AI 写说明" }}
+          </button>
+          <button
+            class="emd-btn emd-btn-sm"
+            :disabled="busy || aiReviewing || files.length === 0"
+            title="让 AI 审查当前变更的潜在缺陷、安全边界与可读性"
+            @click="aiReviewChanges"
+          >
+            <Icon name="search" :size="11" />
+            {{ aiReviewing ? "拉取 Diff…" : "AI 审查" }}
           </button>
           <span class="gp-spacer" />
           <template v-if="currentKind === 'git'">
@@ -507,19 +516,18 @@
               <Icon name="x" :size="13" />
             </button>
           </div>
-          <div class="gp-diff-body">
-            <div v-for="(l, i) in diffLines" :key="i" class="gp-diff-line" :class="diffClass(l)">
-              <span class="gp-diff-num">{{ l.num }}</span>
-              <span class="gp-diff-text">{{ l.text }}</span>
-            </div>
-            <div v-if="diffLines.length === 0" class="gp-empty">{{ t("gt.noDiff") }}</div>
+          <div class="gp-diff-body gp-diff-view-wrap">
+            <DiffView :diff="diff.raw" :path="diff.path" />
           </div>
           <div class="gp-diff-actions">
             <button class="emd-btn" @click="copyDiff">
               <Icon name="copy" :size="12" /> {{ t("c.copy") }}
             </button>
+            <button class="emd-btn" @click="askAiReviewDiff">
+              <Icon name="search" :size="12" /> AI 审查改动
+            </button>
             <button class="emd-btn emd-btn-accent" @click="askAiCommit">
-              <Icon name="play" :size="12" /> {{ t("gt.aiCommit") }}
+              <Icon name="zap" :size="12" /> {{ t("gt.aiCommit") }}
             </button>
           </div>
         </div>
@@ -531,6 +539,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import Icon from "../common/Icon.vue";
+import DiffView from "../common/DiffView.vue";
 import DropdownMenu, { type DropItem } from "../common/DropdownMenu.vue";
 import { useEditorStore } from "../../stores/editor";
 import { useUiStore, type OperationReport } from "../../stores/ui";
@@ -570,11 +579,12 @@ const flatMode = ref(false);
 const fileQuery = ref("");
 const statusFilter = ref("");
 
-// 提交与 AI 起草
+// 提交与 AI 起草/审查
 const commitInputRef = ref<HTMLTextAreaElement>();
 const commitMsg = ref("");
 const amendCommit = ref(false);
 const aiDrafting = ref(false);
+const aiReviewing = ref(false);
 
 // Git 分支 / SVN 切版抽屉
 const branchBarOpen = ref(false);
@@ -1127,6 +1137,45 @@ async function submitCommit(andPush: boolean) {
   }
 }
 
+const LOCKFILE_RE = /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|poetry\.lock|composer\.lock)$/i;
+
+/** 并发抓取待提交变更的真实 Diff 片段（跳过锁文件、单文件截断与总量限额，兼顾速度与精准度） */
+async function collectRealDiffSummary(
+  list: VcsFileStatus[],
+  maxTotalChars = 4800,
+): Promise<{ fileList: string; diffText: string }> {
+  const fileList = list
+    .slice(0, 30)
+    .map((f) => `${f.status} ${f.path}`)
+    .join("\n");
+  const candidates = list
+    .filter((f) => f.status !== "?" && !LOCKFILE_RE.test(f.path))
+    .slice(0, 8);
+  const chunks = await Promise.all(
+    candidates.map(async (f) => {
+      try {
+        const raw = await api.vcsDiff(f.path, vault.vcsPreferred || null);
+        if (!raw || !raw.trim()) return "";
+        const clipped = raw.length > 1200 ? raw.slice(0, 1200) + "\n... (truncated)" : raw;
+        return `### ${f.path}\n${clipped}`;
+      } catch {
+        return "";
+      }
+    }),
+  );
+  let diffText = "";
+  for (const c of chunks) {
+    if (!c) continue;
+    if (diffText.length + c.length > maxTotalChars) {
+      const remain = maxTotalChars - diffText.length;
+      if (remain > 200) diffText += "\n" + c.slice(0, remain) + "\n... (truncated)";
+      break;
+    }
+    diffText += (diffText ? "\n\n" : "") + c;
+  }
+  return { fileList, diffText };
+}
+
 async function aiDraftCommitMsg() {
   const list =
     selectedPaths.value.size > 0
@@ -1135,19 +1184,40 @@ async function aiDraftCommitMsg() {
   if (!list.length) return;
   aiDrafting.value = true;
   try {
-    const summary = list
-      .slice(0, 30)
-      .map((f) => `${f.status} ${f.path}`)
-      .join("\n");
+    const { fileList, diffText } = await collectRealDiffSummary(list, 4500);
+    const body = diffText
+      ? `变更文件：\n${fileList}\n\n关键 Diff：\n\`\`\`diff\n${diffText}\n\`\`\``
+      : `变更文件：\n${fileList}`;
     const reply = await api.aiChat(
-      `请根据以下变更文件列表，用简体中文写一条简洁、具体的提交说明（1行，不超过50字，不要引号、不要前缀解释，直接输出提交说明本身）：\n\n${summary}`,
+      `请结合以下真实代码变更，用简体中文写一条简洁、准确、具体的提交说明（1行，不超过50字，符合常规提交语义如 feat:/fix:/perf:/refactor:，不要引号、不要前缀解释，直接输出提交说明本身）：\n\n${body}`,
     );
     commitMsg.value = reply.trim().replace(/^["'`]+|["'`]+$/g, "").split("\n")[0].trim();
-    if (commitMsg.value) ui.notify("已生成提交说明", "success");
+    if (commitMsg.value) ui.notify("已结合 Diff 生成提交说明", "success");
   } catch (e) {
     ui.notify(`AI 生成提交说明失败：${e}`, "error");
   } finally {
     aiDrafting.value = false;
+  }
+}
+
+async function aiReviewChanges() {
+  const list =
+    selectedPaths.value.size > 0
+      ? files.value.filter((f) => selectedPaths.value.has(f.path))
+      : files.value.filter((f) => f.path !== ".easyide" && !f.path.startsWith(".easyide/"));
+  if (!list.length) return;
+  aiReviewing.value = true;
+  try {
+    const { fileList, diffText } = await collectRealDiffSummary(list, 6500);
+    agent.openPanel();
+    const prompt = diffText
+      ? `请作为资深工程师审查以下即将提交的 ${kindLabel.value} 变更，按「潜在缺陷 / 边界与安全 / 性能与可读性 / 改进建议」分点指出真正重要的问题（若无明显问题请简短说明通过）：\n\n变更文件：\n${fileList}\n\n\`\`\`diff\n${diffText}\n\`\`\``
+      : `当前待提交的 ${kindLabel.value} 变更文件如下（含新增未跟踪文件），请帮我做提交前检查并提示需要注意的风险：\n\n${fileList}`;
+    void agent.run(prompt);
+  } catch (e) {
+    ui.notify(`拉取变更 Diff 失败：${e}`, "error");
+  } finally {
+    aiReviewing.value = false;
   }
 }
 
@@ -1418,39 +1488,6 @@ function addAllToBatch() {
 
 // ---- Diff 模态框 ----
 const diff = reactive({ visible: false, path: "", raw: "" });
-interface DiffLine {
-  num: string;
-  text: string;
-  kind: "add" | "del" | "hunk" | "meta" | "ctx";
-}
-
-const diffLines = computed<DiffLine[]>(() => {
-  if (!diff.raw) return [];
-  const out: DiffLine[] = [];
-  let lineNo = 0;
-  for (const raw of diff.raw.split("\n")) {
-    if (raw.startsWith("@@")) {
-      const m = raw.match(/\+(\d+)/);
-      if (m) lineNo = Number(m[1]) - 1;
-      out.push({ num: "…", text: raw, kind: "hunk" });
-    } else if (raw.startsWith("+++") || raw.startsWith("---") || raw.startsWith("diff ") || raw.startsWith("index ") || raw.startsWith("Index: ")) {
-      out.push({ num: "", text: raw, kind: "meta" });
-    } else if (raw.startsWith("+")) {
-      lineNo++;
-      out.push({ num: String(lineNo), text: raw, kind: "add" });
-    } else if (raw.startsWith("-")) {
-      out.push({ num: "-", text: raw, kind: "del" });
-    } else {
-      lineNo++;
-      out.push({ num: String(lineNo), text: raw, kind: "ctx" });
-    }
-  }
-  return out;
-});
-
-function diffClass(l: DiffLine) {
-  return `is-${l.kind}`;
-}
 
 async function showDiffByPath(path: string) {
   diff.path = path;
@@ -1466,6 +1503,14 @@ async function showDiffByPath(path: string) {
 function copyDiff() {
   void navigator.clipboard.writeText(diff.raw);
   ui.notify("已复制 Diff 内容", "success");
+}
+
+function askAiReviewDiff() {
+  diff.visible = false;
+  agent.openPanel();
+  void agent.run(
+    `请帮我深度审查以下 ${kindLabel.value} 变更（${diff.path}），指出潜在 Bug、边界漏洞、性能或可维护性问题，并给出具体修改建议：\n\n\`\`\`diff\n${diff.raw.slice(0, 6500)}\n\`\`\``,
+  );
 }
 
 function askAiCommit() {
@@ -2140,38 +2185,10 @@ onMounted(() => {
 .gp-diff-body {
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  padding: 8px 0;
-  font-family: var(--font-mono);
-  font-size: var(--font-ui-smaller);
-  line-height: 1.5;
-  background: var(--background-primary);
-}
-.gp-diff-line {
+  overflow: hidden;
   display: flex;
-  padding: 0 12px;
-  white-space: pre;
-}
-.gp-diff-num {
-  width: 44px;
-  flex-shrink: 0;
-  color: var(--text-faint);
-  user-select: none;
-}
-.gp-diff-line.is-add {
-  background: rgba(63, 185, 80, 0.14);
-  color: var(--vcs-added);
-}
-.gp-diff-line.is-del {
-  background: rgba(233, 49, 71, 0.14);
-  color: var(--text-error);
-}
-.gp-diff-line.is-hunk {
-  color: var(--interactive-accent);
-  background: var(--interactive-accent-hover-alt);
-}
-.gp-diff-line.is-meta {
-  color: var(--text-faint);
+  flex-direction: column;
+  background: var(--background-primary);
 }
 .gp-diff-actions {
   display: flex;

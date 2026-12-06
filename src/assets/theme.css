@@ -82,6 +82,26 @@
   --vcs-line-added-bg: rgba(98, 151, 85, 0.14);
   --vcs-line-modified-bg: rgba(104, 151, 187, 0.17);
   --vcs-line-deleted-bg: rgba(233, 49, 71, 0.12);
+
+  /* 控制台与 Diff 语义行背景令牌 */
+  --cs-err-bg: rgba(233, 49, 71, 0.085);
+  --cs-warn-bg: rgba(210, 153, 34, 0.085);
+  --diff-add-bg: rgba(74, 166, 98, 0.13);
+  --diff-add-gutter: rgba(74, 166, 98, 0.22);
+  --diff-del-bg: rgba(233, 49, 71, 0.13);
+  --diff-del-gutter: rgba(233, 49, 71, 0.22);
+  --diff-hunk-bg: rgba(139, 108, 239, 0.11);
+  --diff-cmt-bg: rgba(255, 255, 255, 0.045);
+
+  /* 注释标注胶囊色（TODO / FIXME / HACK / NOTE） */
+  --tag-todo-bg: rgba(139, 108, 239, 0.22);
+  --tag-todo-fg: #b9a4ff;
+  --tag-fix-bg: rgba(233, 49, 71, 0.22);
+  --tag-fix-fg: #ff808e;
+  --tag-warn-bg: rgba(210, 153, 34, 0.22);
+  --tag-warn-fg: #e8b954;
+  --tag-note-bg: rgba(74, 166, 98, 0.22);
+  --tag-note-fg: #7ad392;
 }
 
 /* ---------- 暗色（Obsidian 默认） ---------- */
@@ -149,6 +169,26 @@
   --vcs-line-added-bg: rgba(98, 151, 85, 0.14);
   --vcs-line-modified-bg: rgba(104, 151, 187, 0.17);
   --vcs-line-deleted-bg: rgba(233, 49, 71, 0.12);
+
+  /* 控制台与 Diff 语义行背景令牌 */
+  --cs-err-bg: rgba(233, 49, 71, 0.085);
+  --cs-warn-bg: rgba(210, 153, 34, 0.085);
+  --diff-add-bg: rgba(74, 166, 98, 0.13);
+  --diff-add-gutter: rgba(74, 166, 98, 0.22);
+  --diff-del-bg: rgba(233, 49, 71, 0.13);
+  --diff-del-gutter: rgba(233, 49, 71, 0.22);
+  --diff-hunk-bg: rgba(139, 108, 239, 0.11);
+  --diff-cmt-bg: rgba(255, 255, 255, 0.045);
+
+  /* 注释标注胶囊色（TODO / FIXME / HACK / NOTE） */
+  --tag-todo-bg: rgba(139, 108, 239, 0.22);
+  --tag-todo-fg: #b9a4ff;
+  --tag-fix-bg: rgba(233, 49, 71, 0.22);
+  --tag-fix-fg: #ff808e;
+  --tag-warn-bg: rgba(210, 153, 34, 0.22);
+  --tag-warn-fg: #e8b954;
+  --tag-note-bg: rgba(74, 166, 98, 0.22);
+  --tag-note-fg: #7ad392;
 }
 
 /* ---------- 亮色（Obsidian 默认） ---------- */
@@ -216,6 +256,26 @@
   --vcs-line-added-bg: rgba(10, 119, 0, 0.09);
   --vcs-line-modified-bg: rgba(0, 50, 160, 0.08);
   --vcs-line-deleted-bg: rgba(211, 47, 47, 0.09);
+
+  /* 控制台与 Diff 语义行背景令牌（亮色高清晰度） */
+  --cs-err-bg: rgba(233, 49, 71, 0.065);
+  --cs-warn-bg: rgba(161, 92, 0, 0.065);
+  --diff-add-bg: rgba(60, 154, 82, 0.11);
+  --diff-add-gutter: rgba(60, 154, 82, 0.18);
+  --diff-del-bg: rgba(233, 49, 71, 0.10);
+  --diff-del-gutter: rgba(233, 49, 71, 0.18);
+  --diff-hunk-bg: rgba(139, 108, 239, 0.09);
+  --diff-cmt-bg: rgba(110, 119, 129, 0.085);
+
+  /* 注释标注胶囊色（TODO / FIXME / HACK / NOTE） */
+  --tag-todo-bg: rgba(139, 108, 239, 0.14);
+  --tag-todo-fg: #6747d6;
+  --tag-fix-bg: rgba(233, 49, 71, 0.13);
+  --tag-fix-fg: #c91e34;
+  --tag-warn-bg: rgba(161, 92, 0, 0.13);
+  --tag-warn-fg: #9a5800;
+  --tag-note-bg: rgba(60, 154, 82, 0.13);
+  --tag-note-fg: #26783b;
 }
 
 /* ---------- 基础重置与元素样式 ---------- */

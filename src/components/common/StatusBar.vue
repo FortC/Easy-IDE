@@ -20,6 +20,14 @@
       <span v-else-if="sync.lastError" class="sb-item sb-sync-err" :title="sync.lastError">
         <Icon name="alert-triangle" :size="12" /> {{ t("sb.syncFail") }}
       </span>
+      <button
+        v-if="ui.context === 'dev' && consoleStore.problemCount > 0"
+        class="sb-btn sb-prob"
+        :title="`控制台共有 ${consoleStore.problemCount} 条问题，点击展开查看`"
+        @click="openProblems"
+      >
+        <Icon name="alert-triangle" :size="11" /> {{ consoleStore.problemCount }}
+      </button>
       <span v-if="editor.saving" class="sb-item">{{ t("sb.saving") }}</span>
       <span v-else-if="editor.isDirty" class="sb-item sb-dirty">{{ t("sb.unsaved") }}</span>
     </div>
@@ -72,6 +80,15 @@
       <span v-if="editor.isOpen && !isMd" class="sb-item sb-faint">{{ editor.indentLabel }}</span>
       <button
         v-if="editor.isOpen && !isMd"
+        class="sb-btn"
+        :class="editor.codeWordWrap ? 'sb-pred-on' : 'sb-faint'"
+        title="点击切换代码自动折行（适合查看长连接串/长 SQL）"
+        @click="toggleWrap"
+      >
+        {{ editor.codeWordWrap ? "折行" : "不折行" }}
+      </button>
+      <button
+        v-if="editor.isOpen && !isMd"
         class="sb-btn sb-faint"
         title="点击切换当前文件换行符 (LF ↔ CRLF)"
         @click="switchLineEnding"
@@ -119,6 +136,7 @@ import { useSyncStore } from "../../stores/sync";
 import { useVaultStore } from "../../stores/vault";
 import { useUiStore } from "../../stores/ui";
 import { useSettingsStore } from "../../stores/settings";
+import { useConsoleStore } from "../../stores/console";
 import { isMarkdown } from "../../lib/filetypes";
 import { APP_VERSION, BUILD_ID } from "../../build";
 import { t, tf } from "../../i18n";
@@ -129,6 +147,7 @@ const sync = useSyncStore();
 const vault = useVaultStore();
 const ui = useUiStore();
 const settings = useSettingsStore();
+const consoleStore = useConsoleStore();
 const backlinkCount = ref(0);
 const bmCount = ref(0);
 const predictBusy = ref(false);
@@ -150,6 +169,16 @@ function refreshBookmarksCount() {
 function switchLineEnding() {
   const next = editor.toggleLineEnding();
   if (next) ui.notify(`已切换当前文件换行符为 ${next}`, "info");
+}
+
+function toggleWrap() {
+  editor.toggleCodeWordWrap();
+  ui.notify(editor.codeWordWrap ? "已开启代码自动折行" : "已关闭代码自动折行", "info");
+}
+
+function openProblems() {
+  ui.consoleVisible = true;
+  ui.consoleTab = "problems";
 }
 
 function togglePredict() {
@@ -356,6 +385,9 @@ onUnmounted(() => {
 }
 .sb-dirty {
   color: var(--text-warning);
+}
+.sb-prob {
+  color: var(--text-error);
 }
 .sb-branch {
   color: var(--interactive-accent);

@@ -46,7 +46,12 @@ export function buildEditorContextItems(info: EditorContextInfo): DropItem[] {
     { key: "sep-ai", label: "", separator: true },
   );
   if (info.hasSelection) {
-    items.push({ key: "aiExplain", label: "让 AI 解读选中代码", icon: "zap", hint: "Ctrl+I" });
+    items.push(
+      { key: "aiExplain", label: "AI 解读选中代码", icon: "zap", hint: "Ctrl+I" },
+      { key: "aiRefactor", label: "AI 重构优化选中代码", icon: "sliders" },
+      { key: "aiComment", label: "AI 生成中文注释", icon: "pencil" },
+      { key: "aiTest", label: "AI 生成单元测试", icon: "check-square" },
+    );
   } else {
     items.push({ key: "aiAsk", label: "在 AI 面板中提问", icon: "zap", hint: "Ctrl+I" });
   }
@@ -178,8 +183,24 @@ export async function execEditorContextAction(
     void agent.run("请简明解读选中的这段代码逻辑、关键依赖与潜在风险。");
     return;
   }
+  if (key === "aiRefactor") {
+    agent.openPanel();
+    void agent.run("请审查选中的这段代码，指出可读性、边界或性能隐患，并给出可直接应用的重构建议。");
+    return;
+  }
+  if (key === "aiComment") {
+    agent.openPanel();
+    void agent.run("请为选中的这段代码补充清晰、简洁的中文文档注释与关键逻辑注释，不改变原有业务逻辑。");
+    return;
+  }
+  if (key === "aiTest") {
+    agent.openPanel();
+    void agent.run("请为选中的这段代码编写覆盖正常路径与关键边界条件的单元测试用例。");
+    return;
+  }
   if (key === "aiAsk") {
     agent.openPanel();
+    setTimeout(() => window.dispatchEvent(new CustomEvent("emd-focus-ai-input")), 60);
     return;
   }
   if (key === "formatIndent") {
