@@ -66,10 +66,12 @@ MCP 客户端配置示例（Claude Code / Codex / Cursor / Antigravity）：
 
 ## 安装 / Install
 
-- **Windows 安装包（推荐）**：下载 `EasyIDE_0.5.0_x64-setup.exe`（中文向导、当前用户安装免管理员、自动注册右键菜单，内置 `easyide-cli.exe` 与灰度增量自动更新）。
+- **Windows 安装包（推荐）**：下载 `EasyIDE_0.5.1_x64-setup.exe`（中文向导、当前用户安装免管理员、自动注册右键菜单，内置 `easyide-cli.exe` 与灰度增量自动更新）。
   - 官网直链：[https://www.clblog.online/dl/v1/installer/easy-ide/windows-x64/latest](https://www.clblog.online/dl/v1/installer/easy-ide/windows-x64/latest)
   - GitHub Releases：[https://github.com/FortC/Easy-IDE/releases](https://github.com/FortC/Easy-IDE/releases)
 - **便携免安装版**：从 release 产物直接运行 `EasyIDE.exe`。
+- **应用内更新**：打开「设置 → 关于」检查并下载更新，确认重启后完成安装。公司节点优先，连接失败或服务端异常时使用云端节点；更新前会保存所有打开的修改，保存失败则停止更新。早于内置更新功能的版本需先使用安装包覆盖安装一次。更新异常中断后如果无法启动，请使用官网安装包覆盖安装。
+- **多项目运行与调试**：运行配置按工作区隔离，切换项目时不让旧项目的热编译回调误停其他服务；JDWP 调试端口发生冲突时，后启动的项目会使用空闲端口，启动提示显示实际端口。Tomcat 的 HTTP 端口仍由各项目配置决定。
 
 ## 使用 / Usage
 

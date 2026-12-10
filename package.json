@@ -1,13 +1,14 @@
 {
   "name": "easyide",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "build:cli": "cd src-tauri && cargo build --release --bin easyide-cli",
     "verify": "npm run build && node scripts/check-bundle.mjs",
+    "test:multi-project": "node --test scripts/test-multi-project.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "icon": "node scripts/clean_logo.mjs brand/master_src.png brand/master_clean.png src-tauri/app-icon.png && tauri icon src-tauri/app-icon.png"

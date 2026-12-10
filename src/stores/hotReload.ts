@@ -17,6 +17,7 @@ export interface HotReloadState {
   compiling: boolean;
   lastBuildOk: boolean | null;
   lastBuildMsg: string;
+  generation: number;
   _managed: Record<number, ManagedRunMeta>;
   _pendingFiles: Set<string>;
   _timer: ReturnType<typeof setTimeout> | null;
@@ -30,6 +31,7 @@ export const useHotReloadStore = defineStore("hotReload", {
     compiling: false,
     lastBuildOk: null,
     lastBuildMsg: "",
+    generation: 0,
     _managed: {},
     _pendingFiles: new Set<string>(),
     _timer: null,
@@ -84,6 +86,7 @@ export const useHotReloadStore = defineStore("hotReload", {
     },
 
     dispose() {
+      this.generation++;
       if (this._timer) clearTimeout(this._timer);
       this._timer = null;
       this._pendingFiles.clear();

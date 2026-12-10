@@ -158,6 +158,8 @@ export const useVaultStore = defineStore("vault", {
       }
     },
     async open(path: string) {
+      // 后端在调用期间就会切换工作区；先使旧热编译回调失效，避免其操作新工作区。
+      useHotReloadStore().dispose();
       const res: OpenVaultResult = await api.openVault(path);
       this.root = res.root;
       this.opened = true;
@@ -169,7 +171,6 @@ export const useVaultStore = defineStore("vault", {
       this.focusedTreePath = "";
       void import("../lib/localSuggest").then((m) => m.invalidateLocalSuggest());
       // 换工作区同样要解除旧接管与旧编辑器标签
-      useHotReloadStore().dispose();
       useRunConfigStore().reset();
       useEditorStore().reset();
       void import("./pkgBatch").then((m) => m.usePkgBatchStore().reset());
@@ -183,6 +184,7 @@ export const useVaultStore = defineStore("vault", {
       }
     },
     async create(path: string) {
+      useHotReloadStore().dispose();
       const res = await api.createVault(path);
       this.root = res.root;
       this.opened = true;
@@ -192,12 +194,12 @@ export const useVaultStore = defineStore("vault", {
       this.multiSelected = {};
       this.focusedTreePath = "";
       void import("../lib/localSuggest").then((m) => m.invalidateLocalSuggest());
-      useHotReloadStore().dispose();
       useEditorStore().reset();
       await this.loadDir("");
       await this.loadVaultList();
     },
     async close() {
+      useHotReloadStore().dispose();
       await api.closeVault();
       this.opened = false;
       this.root = "";
@@ -207,7 +209,6 @@ export const useVaultStore = defineStore("vault", {
       this.focusedTreePath = "";
       void import("../lib/localSuggest").then((m) => m.invalidateLocalSuggest());
       // B6：离开工作区必须解除热部署接管，否则旧项目的进程 id 会被带着重启
-      useHotReloadStore().dispose();
       useRunConfigStore().reset();
       useEditorStore().reset();
       useUiStore().reset();

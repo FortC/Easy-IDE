@@ -17,6 +17,7 @@ export interface ManagedRunMeta {
 
 export interface HotReloadStoreLike {
   compiling: boolean;
+  generation: number;
   lastBuildOk: boolean | null;
   lastBuildMsg: string;
   _managed: Record<number, ManagedRunMeta>;
@@ -47,6 +48,7 @@ function moduleOf(rel: string, modPaths: string[]): string | null {
 export async function drainAndRebuild(store: HotReloadStoreLike): Promise<void> {
   const consoleStore = useConsoleStore();
   const ui = useUiStore();
+  const generation = store.generation;
   const entries = Object.entries(store._managed);
   if (!entries.length) {
     store._pendingFiles.clear();
@@ -75,6 +77,7 @@ export async function drainAndRebuild(store: HotReloadStoreLike): Promise<void> 
       return;
     }
   }
+  if (store.generation !== generation) return;
 
   const byModule = new Map<string, string[]>();
   for (const f of files) {
@@ -89,6 +92,7 @@ export async function drainAndRebuild(store: HotReloadStoreLike): Promise<void> 
   store.compiling = true;
   try {
     for (const [module, mods] of byModule) {
+      if (store.generation !== generation) return;
       const matched = entries.filter(
         ([, v]) => v.module === module || v.module === "*" || !!v.deps?.includes(module),
       );
@@ -97,7 +101,7 @@ export async function drainAndRebuild(store: HotReloadStoreLike): Promise<void> 
       const isDepOfNonJRebel = matched.some(
         ([, v]) => !v.jrebel && v.module !== module && !!v.deps?.includes(module),
       );
-      await compileThenRestart(store, module, mods, runIds, isDepOfNonJRebel, consoleStore, ui);
+      await compileThenRestart(store, module, mods, runIds, isDepOfNonJRebel, consoleStore, ui, generation);
     }
   } finally {
     store.compiling = false;
@@ -115,7 +119,9 @@ async function compileThenRestart(
   isDepOfNonJRebel: boolean,
   consoleStore: ReturnType<typeof useConsoleStore>,
   ui: ReturnType<typeof useUiStore>,
+  generation: number,
 ) {
+  if (store.generation !== generation) return;
   const hasCompiledSrc = files.some((f) => /\.(java|kt)$/i.test(f));
   const goal = isDepOfNonJRebel
     ? "install -DskipTests -Dmaven.javadoc.skip=true -Dmaven.source.skip=true"
@@ -133,11 +139,13 @@ async function compileThenRestart(
     consoleStore.trackSpawned(spawned.id, spawned.command, { pid: spawned.pid });
     code = (await consoleStore.waitExit(spawned.id)).code;
   } catch (e) {
+    if (store.generation !== generation) return;
     store.lastBuildOk = false;
     store.lastBuildMsg = String(e);
     ui.notify(store.lastBuildMsg, "error");
     return;
   }
+  if (store.generation !== generation) return;
 
   if (code !== 0) {
     store.lastBuildOk = false;
@@ -159,6 +167,7 @@ async function compileThenRestart(
   store.lastBuildMsg =
     jrebelIds.length > 0 ? "JRebel 已热加载，正在重启普通服务" : "编译通过，正在重启";
   for (const id of restartIds) {
+    if (store.generation !== generation) return;
     const run = consoleStore.runs.find((r) => r.id === id);
     if (!run) continue;
     const meta = store._managed[id];
@@ -166,11 +175,13 @@ async function compileThenRestart(
     if (meta?.configId) {
       store.unwatch(id);
       const { useRunConfigStore } = await import("../stores/runConfigs");
+      if (store.generation !== generation) return;
       await useRunConfigStore().execute(meta.configId, meta.mode ?? "run");
       continue;
     }
     consoleStore.stop(id);
     await consoleStore.waitExit(id);
+    if (store.generation !== generation) return;
     store.unwatch(id);
     try {
       const fresh = await consoleStore.spawn(run.command, {

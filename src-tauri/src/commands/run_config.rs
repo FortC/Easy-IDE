@@ -219,6 +219,18 @@ pub(crate) fn jdwp_arg_for_jdk(port: u16, jdk_version: &str) -> String {
     )
 }
 
+/// 多个项目同时调试时，保留首选端口；被占用则选择临时空闲端口，不修改保存的配置。
+fn available_debug_port(preferred: u16) -> Result<u16, String> {
+    use std::net::{Ipv4Addr, TcpListener};
+    if TcpListener::bind((Ipv4Addr::UNSPECIFIED, preferred)).is_ok() {
+        return Ok(preferred);
+    }
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .map_err(|e| format!("无法为调试器选择空闲端口：{e}"))?;
+    listener.local_addr().map(|addr| addr.port())
+        .map_err(|e| format!("无法读取调试器端口：{e}"))
+}
+
 /// 组装 Maven 命令行（不拼危险 shell 注入，仍经 is_dangerous 复检）
 pub(crate) fn build_maven_command(
     cfg: &RunConfig,
@@ -1344,7 +1356,8 @@ pub async fn run_config_execute(
 
         // 3) JDWP Debug 端口注入（兼容 JDK 8 与 JDK 9+）
         let debug_port = if use_debug {
-            let p = if cfg.debug_port == 0 { 5005 } else { cfg.debug_port };
+            let preferred = if cfg.debug_port == 0 { 5005 } else { cfg.debug_port };
+            let p = available_debug_port(preferred)?;
             jvm_args.push(jdwp_arg_for_jdk(p, &jdk_info.version));
             Some(p)
         } else {
@@ -1491,6 +1504,15 @@ mod tests {
         assert!(jdwp_arg_for_jdk(5005, "1.8.0_312").ends_with("address=5005"));
         assert!(jdwp_arg_for_jdk(5005, "17.0.9").ends_with("address=*:5005"));
         assert!(jdwp_arg_for_jdk(8000, "").ends_with("address=*:8000"));
+    }
+
+    #[test]
+    fn debug_port_avoids_an_occupied_listener() {
+        let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let selected = available_debug_port(port).unwrap();
+        assert_ne!(selected, port);
+        assert!(std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, selected)).is_ok());
     }
 
     #[test]

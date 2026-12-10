@@ -301,12 +301,18 @@ async function confirmApplyRestart() {
   if (!staged.value) return;
   const ver = staged.value.version;
   const ok = await ui.confirm(
-    `将保存当前未落盘文件并重启 EasyIDE 以完成 v${ver} 更新（若替换异常会自动回滚原版本），确定立即重启？`,
+    `将保存所有已打开文件并重启 EasyIDE 以完成 v${ver} 更新。替换失败时会尝试恢复原版本；若中断后无法启动，请用官网安装包覆盖安装。确定继续？`,
     { title: `更新至 v${ver}`, confirmText: "立即重启更新" },
   );
   if (!ok) return;
   try {
-    if (editor.isDirty) await editor.save();
+    editor.flushLiveEditor();
+    for (const path of [...editor.tabs]) {
+      if (editor.tabDirty(path)) await editor.save(path);
+    }
+    if (editor.tabs.some((path) => editor.tabDirty(path))) {
+      throw new Error("存在未保存的文件，请先保存后再更新");
+    }
     await applyUpdateAndRestart();
   } catch (e) {
     errMsg.value = String(e);

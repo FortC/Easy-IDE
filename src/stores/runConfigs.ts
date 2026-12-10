@@ -3,9 +3,10 @@ import { api } from "../ipc/tauri";
 import type { JRebelInfo, JdkItem, RunConfig, RunMode, WorkspaceMavenModule } from "../types";
 import { useConsoleStore } from "./console";
 import { useUiStore } from "./ui";
+import { useVaultStore } from "./vault";
 
-export function runConfigActionKey(id: string): string {
-  return `rc:${id}`;
+export function runConfigActionKey(id: string, workspace: string): string {
+  return `rc:${JSON.stringify([workspace.replace(/\\/g, "/").replace(/\/+$/, ""), id])}`;
 }
 
 function normalizeConfig(c: RunConfig): RunConfig {
@@ -131,13 +132,17 @@ export const useRunConfigStore = defineStore("runConfigs", {
       if (!cfg) return { ok: false, message: "未找到对应的运行配置" };
       const consoleStore = useConsoleStore();
       const ui = useUiStore();
-      const actionKey = runConfigActionKey(id);
+      const workspace = useVaultStore().root;
+      const actionKey = runConfigActionKey(id, workspace);
 
       // 若该配置已有进程在运行，先平滑停止旧进程避免端口冲突
       const existing = consoleStore.activeOf(actionKey);
       if (existing) {
         consoleStore.stop(existing.id);
         await consoleStore.waitExit(existing.id, 5000);
+      }
+      if (useVaultStore().root !== workspace) {
+        return { ok: false, message: "项目已切换，已取消启动" };
       }
 
       try {
@@ -164,25 +169,31 @@ export const useRunConfigStore = defineStore("runConfigs", {
           ui.consoleVisible = true;
         }
         // 长驻服务接入热部署编排：传入 workspace_deps 支持跨包/多模块源码修改热替换
-        if (res.background) {
+        if (res.background && useVaultStore().root === workspace) {
           const { useHotReloadStore } = await import("./hotReload");
-          useHotReloadStore().watch(res.id, res.working_dir || ".", res.command, {
-            jrebel: res.jrebel_active,
-            configId: id,
-            mode,
-            deps: res.workspace_deps ?? [],
-          });
+          if (useVaultStore().root === workspace) {
+            useHotReloadStore().watch(res.id, res.working_dir || ".", res.command, {
+              jrebel: res.jrebel_active,
+              configId: id,
+              mode,
+              deps: res.workspace_deps ?? [],
+            });
+          }
         }
         const depNote =
           res.workspace_deps && res.workspace_deps.length > 0
             ? `，已联动 ${res.workspace_deps.length} 个工作区依赖`
             : "";
+        const preferredDebugPort = cfg.debug_port || 5005;
+        const portNote = res.debug_port && res.debug_port !== preferredDebugPort
+          ? `，原调试端口 ${preferredDebugPort} 已占用，已使用 ${res.debug_port}`
+          : "";
         const tip = res.jrebel_active
           ? res.debug_port
-            ? `JRebel Debug 已启动（PID ${res.pid}，JDWP ${res.debug_port}${depNote}）`
+            ? `JRebel Debug 已启动（PID ${res.pid}，JDWP ${res.debug_port}${portNote}${depNote}）`
             : `JRebel 已启动（PID ${res.pid}${depNote}，改代码自动热替换无需重启）`
           : res.debug_port
-            ? `调试已启动（PID ${res.pid}，JDWP ${res.debug_port}${depNote}）`
+            ? `调试已启动（PID ${res.pid}，JDWP ${res.debug_port}${portNote}${depNote}）`
             : `已启动 PID ${res.pid}${depNote}`;
         ui.notify(tip, "success");
         return { ok: true, message: tip };

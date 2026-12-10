@@ -348,7 +348,7 @@ const rcIcon = computed(() => {
   return sel.kind === "maven" ? "package" : "terminal";
 });
 function rcStateOf(id: string): "ready" | "running" | null {
-  const st = consoleStore.activeOf(runConfigActionKey(id))?.status;
+  const st = consoleStore.activeOf(runConfigActionKey(id, vault.root))?.status;
   return st === "ready" || st === "running" ? st : null;
 }
 const rcReady = computed(() => (runConfigs.selected ? rcStateOf(runConfigs.selected.id) === "ready" : false));
@@ -359,7 +359,7 @@ const rcTitle = computed(() => {
   const lines = [sel.name];
   if (sel.working_dir) lines.push(sel.working_dir);
   if (sel.command) lines.push(sel.command);
-  const r = consoleStore.activeOf(runConfigActionKey(sel.id));
+  const r = consoleStore.activeOf(runConfigActionKey(sel.id, vault.root));
   if (r?.status === "ready") lines.push(tf("rb.readyTip", { pid: r.pid }));
   else if (r?.status === "running") lines.push(tf("rb.startingTip", { pid: r.pid }));
   return lines.join("\n");
@@ -448,11 +448,11 @@ const restarting = ref(false);
 const activeEntry = computed<ActiveEntry | null>(() => {
   const sel = runConfigs.selected;
   if (sel) {
-    const r = consoleStore.activeOf(runConfigActionKey(sel.id));
+    const r = consoleStore.activeOf(runConfigActionKey(sel.id, vault.root));
     if (r) return { kind: "rc", config: sel, run: r };
   }
   for (const c of runConfigs.configs) {
-    const r = consoleStore.activeOf(runConfigActionKey(c.id));
+    const r = consoleStore.activeOf(runConfigActionKey(c.id, vault.root));
     if (r) return { kind: "rc", config: c, run: r };
   }
   for (const a of saved.ordered) {

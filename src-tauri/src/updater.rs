@@ -2,7 +2,7 @@
 //!
 //! 协议完全兼容 `downloadcenter/protocol.py` + `server.py`：
 //! - 匿名灰度分组：`cohort = u32::from_be_bytes(sha256("easy-ide:" + local_uuid)[..4]) % 100`（仅上传 0..99，不上传设备/身份信息）
-//! - 轻量检查：`GET <base>/v1/check/easy-ide/windows-x64/<channel>?current_version=<ver>&cohort=<0..99>`
+//! - 检查版本清单，并在本地比较版本和匿名灰度分组
 //! - 增量分块下载：复用本机已安装文件的 FastCDC 内容定义分块，仅拉取缺失 `/v1/blobs/<sha256>`，每块与全文件均强校验 SHA-256
 //! - 原子替换重启：将校验通过的产物暂存后，由独立无窗脚本等待主进程退出 → 备份并写 `.update-journal.json` → 替换文件（失败自动回滚）→ 重启新版本
 
@@ -17,7 +17,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
-pub const DEFAULT_UPDATE_BASE_URL: &str = "https://www.clblog.online/dl";
+pub const DEFAULT_UPDATE_BASE_URL: &str = "https://192.168.99.206:9443";
+const CLOUD_UPDATE_BASE_URL: &str = "https://www.clblog.online:9443";
 pub const UPDATE_APP_ID: &str = "easy-ide";
 pub const UPDATE_PLATFORM: &str = "windows-x64";
 
@@ -32,6 +33,7 @@ struct StagedRelease {
     channel: String,
     stage_dir: PathBuf,
     files: Vec<String>,
+    hashes: Vec<String>,
 }
 
 static STAGED_RELEASE: OnceLock<Mutex<Option<StagedRelease>>> = OnceLock::new();
@@ -94,32 +96,6 @@ pub struct UpdateStageSummary {
     pub total_bytes: u64,
     pub files_count: usize,
     pub stage_dir: String,
-}
-
-#[derive(Deserialize)]
-struct ServerCheckResp {
-    app: String,
-    platform: String,
-    channel: String,
-    latest_version: String,
-    #[serde(default)]
-    sequence: u64,
-    #[serde(default = "default_rollout")]
-    rollout_percent: u8,
-    #[serde(default)]
-    eligible: bool,
-    #[serde(default)]
-    has_update: bool,
-    #[serde(default)]
-    notes: String,
-    #[serde(default)]
-    published_at: String,
-    #[serde(default)]
-    total_size: u64,
-    #[serde(default)]
-    files_count: usize,
-    #[serde(default)]
-    installer_path: Option<String>,
 }
 
 fn default_rollout() -> u8 {
@@ -293,11 +269,18 @@ fn validate_manifest(m: &ReleaseManifest, expected_channel: &str) -> Result<Hash
     if m.files.is_empty() || m.files.len() > 50_000 {
         return Err("更新清单文件数量异常".into());
     }
+    if !m.files.iter().any(|f| f.path.eq_ignore_ascii_case("EasyIDE.exe")) {
+        return Err("更新清单缺少 EasyIDE 主程序".into());
+    }
     let mut seen = HashSet::new();
     let mut refs: HashMap<String, usize> = HashMap::new();
     for f in &m.files {
         validate_rel_path(&f.path)?;
         let low = f.path.to_ascii_lowercase();
+        // 更新只管理安装包自带的可执行文件，不能覆盖工作区或用户自建文件。
+        if low != "easyide.exe" && low != "easyide-cli.exe" {
+            return Err(format!("更新清单包含不受管理的文件: {}", f.path));
+        }
         if !seen.insert(low) {
             return Err(format!("更新清单存在重复路径: {}", f.path));
         }
@@ -328,17 +311,29 @@ fn validate_manifest(m: &ReleaseManifest, expected_channel: &str) -> Result<Hash
 /// 读取或生成本地匿名客户端 UUID（仅用于本地计算 0..99 稳定分组，不上传服务器）
 fn ensure_client_id(app: &AppHandle) -> Result<String, String> {
     let dir = config_dir(app);
-    let _ = fs::create_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建更新配置目录失败: {e}"))?;
     let path = dir.join("update-client-id");
-    if let Ok(existing) = fs::read_to_string(&path) {
-        let trimmed = existing.trim();
-        if trimmed.len() >= 16 {
-            return Ok(trimmed.to_string());
-        }
-    }
     let id = uuid::Uuid::new_v4().to_string();
-    let _ = fs::write(&path, &id);
-    Ok(id)
+    match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => {
+            file.write_all(id.as_bytes()).map_err(|e| format!("保存更新灰度分组失败: {e}"))?;
+            Ok(id)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // 多窗口可能同时初始化：等待创建者完成写入，绝不覆盖已有分组。
+            for _ in 0..50 {
+                if let Ok(existing) = fs::read_to_string(&path) {
+                    let trimmed = existing.trim();
+                    if uuid::Uuid::parse_str(trimmed).is_ok() {
+                        return Ok(trimmed.to_string());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err("读取更新灰度分组失败，请检查本地配置文件".into())
+        }
+        Err(e) => Err(format!("保存更新灰度分组失败: {e}")),
+    }
 }
 
 fn current_exe_info() -> Result<(PathBuf, String), String> {
@@ -355,13 +350,53 @@ fn current_exe_info() -> Result<(PathBuf, String), String> {
     Ok((dir, name))
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
+fn build_http_client(timeout_secs: u64, company: bool) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(timeout_secs))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(format!("EasyIDE/{}", env!("CARGO_PKG_VERSION")))
-        .build()
+        .user_agent(format!("EasyIDE/{}", env!("CARGO_PKG_VERSION")));
+    if company {
+        let ca = reqwest::Certificate::from_pem(include_bytes!("../update-company-ca.crt"))
+            .map_err(|e| format!("加载公司更新证书失败: {e}"))?;
+        builder = builder.add_root_certificate(ca);
+    }
+    builder.build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+}
+
+// 仅连接错误或 5xx 回退；包括 404 在内的有效响应都由公司节点决定。
+fn check_endpoint(ch: &str) -> Result<(String, reqwest::blocking::Response), String> {
+    for (base, company) in [(DEFAULT_UPDATE_BASE_URL, true), (CLOUD_UPDATE_BASE_URL, false)] {
+        let client = build_http_client(20, company)?;
+        let url = format!("{base}/v1/releases/{UPDATE_APP_ID}/{UPDATE_PLATFORM}/{ch}/latest");
+        match client.get(url).send() {
+            Ok(response) if !response.status().is_server_error() => return Ok((base.into(), response)),
+            Ok(response) if !company => return Err(format!("更新服务器异常: HTTP {}", response.status())),
+            Err(e) if !company => return Err(format!("连接更新服务器失败: {e}")),
+            _ => continue,
+        }
+    }
+    Err("无法连接更新服务器".into())
+}
+
+fn is_newer(version: &str, current: &str) -> bool {
+    fn parse_version(raw: &str) -> Result<semver::Version, semver::Error> {
+        let (base, fix) = raw.split_once("fix").map_or((raw, None), |(a, b)| (a, Some(b)));
+        let dots = base.bytes().filter(|&b| b == b'.').count();
+        let normalized = match (dots, fix) {
+            (1, Some("")) => format!("{base}.1"),
+            (1, Some(n)) => format!("{base}.{n}"),
+            (0, None) => format!("{base}.0.0"),
+            (1, None) => format!("{base}.0"),
+            _ => raw.to_string(),
+        };
+        semver::Version::parse(&normalized)
+    }
+    match (parse_version(version), parse_version(current)) {
+        (Ok(new), Ok(old)) => new > old,
+        _ => false,
+    }
 }
 
 fn updater_work_root(app: &AppHandle) -> PathBuf {
@@ -397,8 +432,10 @@ pub fn recover_interrupted_update() {
         return;
     }
     let backup_dir = install_dir.join(&plan.backup);
+    let mut recovered = true;
     for act in plan.actions.iter().rev() {
         if validate_rel_path(&act.path).is_err() {
+            recovered = false;
             continue;
         }
         let target = install_dir.join(&act.path);
@@ -407,13 +444,18 @@ pub fn recover_interrupted_update() {
             if let Some(p) = target.parent() {
                 let _ = fs::create_dir_all(p);
             }
-            let _ = fs::rename(&saved, &target);
+            if target.exists() && fs::remove_file(&target).is_err() {
+                recovered = false;
+                continue;
+            }
+            if fs::rename(&saved, &target).is_err() { recovered = false; }
         } else if !act.existed && target.is_file() {
-            let _ = fs::remove_file(&target);
+            if fs::remove_file(&target).is_err() { recovered = false; }
         }
     }
-    let _ = fs::remove_file(&journal);
-    let _ = fs::remove_dir_all(&backup_dir);
+    if recovered && fs::remove_file(&journal).is_ok() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
 }
 
 fn emit_progress(app: &AppHandle, progress: UpdaterProgress) {
@@ -499,15 +541,7 @@ pub async fn updater_check(
     let cur_ver = env!("CARGO_PKG_VERSION").to_string();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let base = DEFAULT_UPDATE_BASE_URL.trim_end_matches('/');
-        let url = format!(
-            "{base}/v1/check/{UPDATE_APP_ID}/{UPDATE_PLATFORM}/{ch}?current_version={cur_ver}&cohort={bucket}"
-        );
-        let client = build_http_client(20)?;
-        let resp = client
-            .get(&url)
-            .send()
-            .map_err(|e| format!("连接更新服务器失败: {e}"))?;
+        let (_base, resp) = check_endpoint(&ch)?;
 
         if resp.status().as_u16() == 404 {
             return Ok(UpdateCheckResult {
@@ -525,9 +559,7 @@ pub async fn updater_check(
                 published_at: String::new(),
                 total_size: 0,
                 files_count: 0,
-                installer_url: Some(format!(
-                    "{base}/v1/installer/{UPDATE_APP_ID}/{UPDATE_PLATFORM}/latest"
-                )),
+                installer_url: Some(format!("https://www.clblog.online/dl/v1/installer/{UPDATE_APP_ID}/{UPDATE_PLATFORM}/latest")),
                 channel_empty: true,
             });
         }
@@ -536,27 +568,31 @@ pub async fn updater_check(
             return Err(format!("更新检查接口返回异常状态码: {}", resp.status()));
         }
 
-        let body: ServerCheckResp = resp
+        let body: ReleaseManifest = resp
             .json()
             .map_err(|e| format!("解析更新检查响应失败: {e}"))?;
-
-        let installer_url = body.installer_path.map(|p| format!("{base}{p}"));
+        validate_manifest(&body, &ch)?;
+        if body.rollout_percent > 100 { return Err("更新灰度比例非法".into()); }
+        let eligible = bucket < body.rollout_percent;
+        let has_update = eligible && is_newer(&body.version, &cur_ver);
+        let total_size = body.files.iter().map(|f| f.size).sum();
+        let files_count = body.files.len();
         Ok(UpdateCheckResult {
             app: body.app,
             platform: body.platform,
             channel: body.channel,
             current_version: cur_ver,
-            latest_version: body.latest_version,
+            latest_version: body.version,
             sequence: body.sequence,
             rollout_percent: body.rollout_percent,
             bucket,
-            eligible: body.eligible,
-            has_update: body.has_update,
+            eligible,
+            has_update,
             notes: body.notes,
             published_at: body.published_at,
-            total_size: body.total_size,
-            files_count: body.files_count,
-            installer_url,
+            total_size,
+            files_count,
+            installer_url: Some(format!("https://www.clblog.online/dl/v1/installer/{UPDATE_APP_ID}/{UPDATE_PLATFORM}/latest")),
             channel_empty: false,
         })
     })
@@ -573,13 +609,23 @@ pub async fn updater_download(
     let ch = sanitize_channel(channel.as_deref().unwrap_or(&settings.update_channel)).to_string();
     let work_root = updater_work_root(&app);
     let (install_dir, exe_name) = current_exe_info()?;
+    let bucket = cohort_bucket(UPDATE_APP_ID, &ensure_client_id(&app)?);
     let app_handle = app.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
         ensure_dir_writable(&install_dir)?;
 
-        let base = DEFAULT_UPDATE_BASE_URL.trim_end_matches('/');
-        let client = build_http_client(120)?;
+        let (base, check) = check_endpoint(&ch)?;
+        if !check.status().is_success() {
+            return Err(format!("更新检查失败（HTTP {}）", check.status()));
+        }
+        let manifest: ReleaseManifest = check.json().map_err(|e| format!("解析更新清单失败: {e}"))?;
+        let refs = validate_manifest(&manifest, &ch)?;
+        if manifest.rollout_percent > 100 || bucket >= manifest.rollout_percent
+            || !is_newer(&manifest.version, env!("CARGO_PKG_VERSION")) {
+            return Err("当前版本没有符合灰度条件的新更新，请重新检查".into());
+        }
+        let client = build_http_client(120, base == DEFAULT_UPDATE_BASE_URL)?;
 
         emit_progress(
             &app_handle,
@@ -594,18 +640,6 @@ pub async fn updater_download(
             },
         );
 
-        let manifest_url = format!("{base}/v1/releases/{UPDATE_APP_ID}/{UPDATE_PLATFORM}/{ch}/latest");
-        let resp = client
-            .get(&manifest_url)
-            .send()
-            .map_err(|e| format!("拉取更新清单失败: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("获取更新清单失败（HTTP {}）", resp.status()));
-        }
-        let manifest: ReleaseManifest = resp
-            .json()
-            .map_err(|e| format!("解析更新清单失败: {e}"))?;
-        let refs = validate_manifest(&manifest, &ch)?;
         let total_bytes: u64 = manifest.files.iter().map(|f| f.size).sum();
 
         let cache_dir = work_root.join("cache");
@@ -802,6 +836,7 @@ pub async fn updater_download(
                 channel: manifest.channel,
                 stage_dir,
                 files: staged_rel_files,
+                hashes: manifest.files.iter().map(|f| f.sha256.clone()).collect(),
             });
         }
 
@@ -834,6 +869,12 @@ pub fn updater_apply_and_restart(app: AppHandle) -> Result<(), String> {
 
     if !staged.stage_dir.is_dir() {
         return Err("暂存更新目录已失效，请重新下载".into());
+    }
+    for (rel, expected) in staged.files.iter().zip(&staged.hashes) {
+        let bytes = fs::read(staged.stage_dir.join(rel)).map_err(|e| format!("读取暂存文件失败: {e}"))?;
+        if sha256_hex(&bytes) != *expected {
+            return Err("暂存文件已发生变化，请重新下载更新".into());
+        }
     }
 
     let (install_dir, exe_name) = current_exe_info()?;
@@ -884,7 +925,7 @@ pub fn updater_apply_and_restart(app: AppHandle) -> Result<(), String> {
         // 生成无窗原子替换脚本：等待当前 PID 退出 → 备份原文件 → 移入新文件 → 失败回滚 → 清理并启动新版本
         let mut script = String::new();
         script.push_str("@echo off\r\n");
-        script.push_str("setlocal enabledelayedexpansion\r\n");
+        script.push_str("setlocal DisableDelayedExpansion\r\n");
         script.push_str("set \"TRIES=0\"\r\n");
         script.push_str(":wait_exit\r\n");
         script.push_str(&format!(
@@ -892,7 +933,7 @@ pub fn updater_apply_and_restart(app: AppHandle) -> Result<(), String> {
         ));
         script.push_str("if not errorlevel 1 (\r\n");
         script.push_str("  set /a TRIES+=1\r\n");
-        script.push_str("  if !TRIES! GEQ 60 goto :fail_exit\r\n");
+        script.push_str("  call if %%TRIES%% GEQ 60 goto :fail_exit\r\n");
         script.push_str("  ping -n 2 127.0.0.1 >nul\r\n");
         script.push_str("  goto :wait_exit\r\n");
         script.push_str(")\r\n");
@@ -931,16 +972,22 @@ pub fn updater_apply_and_restart(app: AppHandle) -> Result<(), String> {
 
         // 失败回滚：恢复所有已备份文件并拉起旧版本
         script.push_str(":rollback\r\n");
-        for rel in staged.files.iter().rev() {
+        script.push_str("set \"ROLLBACK_FAILED=0\"\r\n");
+        for (rel, action) in staged.files.iter().zip(&jdoc.actions).rev() {
             let dst = install_dir.join(rel);
             let bak = backup_dir.join(rel);
             script.push_str(&format!(
-                "if exist {} move /Y {} {} >nul\r\n",
+                "if exist {} (\r\n  move /Y {} {} >nul\r\n  if errorlevel 1 set \"ROLLBACK_FAILED=1\"\r\n)\r\n",
                 cmd_quote(&bak),
                 cmd_quote(&bak),
                 cmd_quote(&dst)
             ));
+            if !action.existed {
+                let src = staged.stage_dir.join(rel);
+                script.push_str(&format!("if not exist {} if exist {} del /F /Q {}\r\n", cmd_quote(&src), cmd_quote(&dst), cmd_quote(&dst)));
+            }
         }
+        script.push_str("if %ROLLBACK_FAILED%==1 goto :fail_exit\r\n");
         script.push_str(&format!("del /F /Q {} 2>nul\r\n", cmd_quote(&journal_path)));
         script.push_str(&format!("rmdir /S /Q {} 2>nul\r\n", cmd_quote(&backup_dir)));
         script.push_str(&format!("start \"\" {}\r\n", cmd_quote(&launch_exe)));
@@ -1023,5 +1070,16 @@ mod tests {
         assert!(validate_rel_path("a\\b.exe").is_err());
         assert!(validate_rel_path(".update-journal.json").is_err());
         assert!(validate_rel_path("CON.txt").is_err());
+    }
+
+    #[test]
+    fn version_check_rejects_downgrades_and_invalid_versions() {
+        assert!(is_newer("0.5.1", "0.5.0"));
+        assert!(!is_newer("0.5.0", "0.5.0"));
+        assert!(!is_newer("0.4.9", "0.5.0"));
+        assert!(!is_newer("not-a-version", "0.5.0"));
+        assert!(is_newer("1.1", "0.5.0"));
+        assert!(!is_newer("1.1", "1.1.0"));
+        assert!(is_newer("1.1fix2", "1.1.1"));
     }
 }
