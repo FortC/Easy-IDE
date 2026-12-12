@@ -169,6 +169,7 @@ export interface AiProfile {
 }
 
 export interface AiCliItem {
+  acp?: boolean;
   id: string;
   name: string;
   command: string;
@@ -186,6 +187,7 @@ export interface AiEnvHints {
 }
 
 export interface AiCliStatus {
+  acp: boolean;
   id: string;
   name: string;
   command: string;
@@ -225,6 +227,7 @@ export interface TeamRunDoc {
 }
 
 export interface TeamTaskLogEvent {
+  delta?: boolean;
   run_id: number;
   team_id: string;
   task_id: string;
@@ -691,6 +694,9 @@ export interface RecipeRunResponse {
 
 /** 项目模块 */
 export interface ProjectModule {
+  local_packages: string[];
+  framework: string;
+  role: "module" | "service" | "web" | "library";
   name: string;
   path: string;
   kind: string;
@@ -754,6 +760,7 @@ export interface ProjectTask {
 
 /** 项目模型（打开工作区探测） */
 export interface ProjectModel {
+  truncated: boolean;
   type: string;
   languages: string[];
   modules: ProjectModule[];

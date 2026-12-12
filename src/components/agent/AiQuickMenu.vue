@@ -2,6 +2,10 @@
   <Teleport to="body">
     <div class="aq-backdrop" @mousedown="emit('close')">
       <div class="aq-pop" :style="posStyle" @mousedown.stop>
+        <div v-if="agent.localEngine" class="aq-sec-hd">
+          <span>当前对话 · {{ agent.localEngine.name }}</span>
+          <button class="aq-link" @click="agent.localEngine = null">切回模型接口</button>
+        </div>
         <!-- 1. 当前档案模型直接切换（支持列表点选、拉取远端模型与手输模型名） -->
         <div class="aq-sec">
           <div class="aq-sec-hd">
@@ -48,12 +52,12 @@
               v-for="m in filteredModels"
               :key="m"
               class="aq-mchip"
-              :class="{ 'is-on': m === currentModelName }"
+              :class="{ 'is-on': !agent.localEngine && m === currentModelName }"
               :title="m"
               @click="pickModel(m)"
             >
               <span class="aq-mchip-txt">{{ m }}</span>
-              <Icon v-if="m === currentModelName" name="check" :size="10" class="aq-chk" />
+              <Icon v-if="!agent.localEngine && m === currentModelName" name="check" :size="10" class="aq-chk" />
             </button>
           </div>
         </div>
@@ -70,7 +74,7 @@
               v-for="p in profiles"
               :key="p.id"
               class="aq-row"
-              :class="{ 'is-on': !settings.data.local_llm_enabled && isActiveProfile(p) }"
+              :class="{ 'is-on': !agent.localEngine && !settings.data.local_llm_enabled && isActiveProfile(p) }"
               @click="pickProfile(p)"
             >
               <span class="aq-badge" :class="p.provider === 'anthropic' ? 'is-a' : 'is-o'">
@@ -82,7 +86,7 @@
               </span>
               <span v-if="!p.api_key" class="aq-tag-warn">未填 Key</span>
               <Icon
-                v-else-if="!settings.data.local_llm_enabled && isActiveProfile(p)"
+                v-else-if="!agent.localEngine && !settings.data.local_llm_enabled && isActiveProfile(p)"
                 name="check"
                 :size="12"
                 class="aq-chk"
@@ -90,7 +94,7 @@
             </button>
             <button
               class="aq-row"
-              :class="{ 'is-on': settings.data.local_llm_enabled }"
+              :class="{ 'is-on': !agent.localEngine && settings.data.local_llm_enabled }"
               @click="toggleLocal"
             >
               <span class="aq-badge is-l">L</span>
@@ -98,17 +102,17 @@
                 <span class="aq-name">本地模型（Ollama / 兼容）</span>
                 <span class="aq-sub">{{ settings.data.local_llm_model || settings.data.local_llm_base }}</span>
               </span>
-              <Icon v-if="settings.data.local_llm_enabled" name="check" :size="12" class="aq-chk" />
+              <Icon v-if="!agent.localEngine && settings.data.local_llm_enabled" name="check" :size="12" class="aq-chk" />
             </button>
           </div>
         </div>
 
         <div class="aq-sep" />
 
-        <!-- 3. 本机 AI CLI 快捷接入（集成终端直连） -->
+
         <div class="aq-sec">
           <div class="aq-sec-hd">
-            <span>AI CLI 快捷启动</span>
+            <span>本机 CLI / ACP 对话</span>
             <button class="aq-icon-btn" title="重新扫描本机 CLI" :disabled="scanning" @click="scanClis">
               <Icon name="refresh-cw" :size="11" />
             </button>
@@ -118,18 +122,20 @@
             <div v-for="c in clis" :key="c.id" class="aq-cli-row">
               <button
                 class="aq-row aq-cli-main"
+                :class="{ 'is-on': agent.localEngine?.id === c.id }"
                 :disabled="!c.found"
-                :title="c.found ? `在底部终端启动 ${c.command}（${c.path}）` : `未检测到 ${c.command}`"
-                @click="launchCli(c, false)"
+                :title="c.found ? `在此对话使用 ${c.command}（${c.path}）` : `未检测到 ${c.command}`"
+                @click="chooseEngine(c)"
               >
                 <span class="aq-dot" :class="{ 'is-ready': c.found }" />
                 <span class="aq-main">
-                  <span class="aq-name">{{ c.name }}</span>
+                  <span class="aq-name">{{ c.name }}{{ c.acp ? " · ACP" : "" }}</span>
                   <span class="aq-sub">{{ c.found ? c.command : c.install_hint || "未安装" }}</span>
                 </span>
               </button>
+              <button v-if="c.found && !c.acp" class="aq-mini" @click="launchCli(c, false)">终端</button>
               <button
-                v-if="c.found && ctxHint"
+                v-if="c.found && !c.acp && ctxHint"
                 class="aq-mini"
                 :title="`启动 ${c.name} 并把当前文件位置（${ctxHint}）复制到剪贴板`"
                 @click="launchCli(c, true)"
@@ -181,7 +187,7 @@ const fetchErr = ref(false);
 const posStyle = computed(() => {
   const r = props.anchor?.getBoundingClientRect();
   if (!r) return { right: "12px", top: "76px" };
-  const top = Math.min(r.bottom + 4, Math.max(40, window.innerHeight - 480));
+  const top = Math.min(r.bottom + 4, Math.max(40, window.innerHeight - 530));
   const right = Math.max(8, window.innerWidth - r.right);
   return { top: `${Math.max(40, top)}px`, right: `${right}px` };
 });
@@ -299,6 +305,7 @@ function isActiveProfile(p: AiProfile): boolean {
 async function pickModel(model: string) {
   const m = model.trim();
   if (!m) return;
+  agent.localEngine = null;
   if (settings.data.local_llm_enabled) {
     settings.data.local_llm_model = m;
     await settings.persist();
@@ -354,6 +361,7 @@ async function pickProfile(p: AiProfile) {
     openAiSettings();
     return;
   }
+  agent.localEngine = null;
   settings.data.local_llm_enabled = false;
   settings.data.active_ai_profile = p.id;
   settings.data.ai_provider = p.provider;
@@ -368,7 +376,8 @@ async function pickProfile(p: AiProfile) {
 }
 
 async function toggleLocal() {
-  settings.data.local_llm_enabled = !settings.data.local_llm_enabled;
+  settings.data.local_llm_enabled = !!agent.localEngine || !settings.data.local_llm_enabled;
+  agent.localEngine = null;
   await settings.persist();
   ui.notify(
     settings.data.local_llm_enabled
@@ -388,6 +397,11 @@ async function scanClis() {
   } finally {
     scanning.value = false;
   }
+}
+
+function chooseEngine(c: AiCliStatus) {
+  agent.localEngine = { id: c.id, name: c.name, acp: c.acp };
+  emit("close");
 }
 
 function launchCli(c: AiCliStatus, withContext: boolean) {
@@ -431,7 +445,7 @@ onMounted(() => {
 .aq-pop {
   position: fixed;
   width: 316px;
-  max-height: 520px;
+  max-height: min(520px, calc(100vh - 60px));
   overflow-y: auto;
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);

@@ -31,6 +31,9 @@ let streamFlushRaf: number | null = null;
 /** AI Agent 薄状态层：所有重提示词/Skill/工具循环/压缩逻辑均由 lib/agentRunner.ts 按需懒加载 */
 export const useAgentStore = defineStore("agent", {
   state: () => ({
+    localEngine: null as { id: string; name: string; acp: boolean } | null,
+    turnId: 0,
+    cancelLocal: null as (() => void) | null,
     sessionId: "",
     title: "",
     items: [] as ChatItem[],
@@ -175,6 +178,7 @@ export const useAgentStore = defineStore("agent", {
 
     async run(userText: string, opts?: AgentRunOptions) {
       if (this.streaming) return;
+      const turn = ++this.turnId;
       this.streaming = true;
       this.stopped = false;
       this.error = "";
@@ -185,10 +189,11 @@ export const useAgentStore = defineStore("agent", {
       this.lastCommandLog = [];
       try {
         const { executeAgentTurn } = await import("../lib/agentRunner");
-        await executeAgentTurn(this, userText, opts);
+        if (turn === this.turnId) await executeAgentTurn(this, userText, opts);
       } catch (e) {
-        if (!this.stopped) this.error = String(e);
+        if (turn === this.turnId && !this.stopped) this.error = String(e);
       } finally {
+        if (turn !== this.turnId) return;
         this.streaming = false;
         this.streamText = "";
         this.streamThinking = "";
@@ -198,6 +203,7 @@ export const useAgentStore = defineStore("agent", {
 
     async compact() {
       if (this.streaming || this.items.length < 2) return;
+      const turn = ++this.turnId;
       this.streaming = true;
       this.stopped = false;
       this.error = "";
@@ -206,10 +212,11 @@ export const useAgentStore = defineStore("agent", {
       this.activeStep = { step: 1, max: 1, tool: "compact" };
       try {
         const { executeAgentCompact } = await import("../lib/agentRunner");
-        await executeAgentCompact(this);
+        if (turn === this.turnId) await executeAgentCompact(this);
       } catch (e) {
-        if (!this.stopped) this.error = String(e);
+        if (turn === this.turnId && !this.stopped) this.error = String(e);
       } finally {
+        if (turn !== this.turnId) return;
         this.streaming = false;
         this.streamText = "";
         this.streamThinking = "";
@@ -298,6 +305,9 @@ export const useAgentStore = defineStore("agent", {
       this._detachTeamWait?.();
     },
     stop() {
+      this.turnId++;
+      this.cancelLocal?.();
+      this.cancelLocal = null;
       pendingDelta = "";
       pendingThink = "";
       if (streamFlushRaf !== null) {
@@ -331,10 +341,12 @@ export const useAgentStore = defineStore("agent", {
     },
 
     async refreshSessions() {
+      const turn = this.turnId;
       try {
-        this.sessions = await api.agentSessionsList();
+        const sessions = await api.agentSessionsList();
+        if (turn === this.turnId) this.sessions = sessions;
       } catch {
-        this.sessions = [];
+        if (turn === this.turnId) this.sessions = [];
       }
     },
     newSession() {
@@ -347,10 +359,12 @@ export const useAgentStore = defineStore("agent", {
     },
     async loadSession(id: string) {
       this.stop();
+      const turn = this.turnId;
       const [doc, { rebuildSessionItems }] = await Promise.all([
         api.agentSessionLoad(id),
         import("../lib/agentRunner"),
       ]);
+      if (turn !== this.turnId) return;
       this.sessionId = doc.id;
       this.title = doc.title;
       this.hitLoopLimit = false;

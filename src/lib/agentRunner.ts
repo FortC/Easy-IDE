@@ -660,15 +660,92 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
+/** 先订阅再启动，短命令在启动 IPC 返回之前也可能已经完成。 */
+async function localReply(store: AgentStore, messages: AgentMessage[]): Promise<string> {
+  const engine = store.localEngine;
+  if (!engine) throw new Error("请选择本地引擎");
+  const turn = store.turnId;
+  const vault = useVaultStore();
+  const workspace = vault.root;
+  const teamId = "chat:" + crypto.randomUUID();
+  const taskId = "reply";
+  const subscriptions: (() => void)[] = [];
+  let worker: number | undefined;
+  let finished = false;
+  let result = "";
+  let diagnostics = "";
+  let renderTimer: number | undefined;
+  let settle!: (text: string) => void;
+  let fail!: (error: Error) => void;
+  const response = new Promise<string>((resolve, reject) => {
+    settle = resolve;
+    fail = reject;
+  });
+  // 完成事件可能早于 teamRunWorker 的返回。
+  void response.catch(() => undefined);
+  function cancel() {
+    if (finished) return;
+    if (worker !== undefined) void api.teamKillWorker(worker).catch(() => undefined);
+    settle("");
+  }
+  store.cancelLocal = cancel;
+  try {
+    const command = await api.teamPreviewCommand(engine.id);
+    if (store.turnId !== turn) return "";
+    const allowed = await store.gateCommand(command,
+      "启动 " + engine.name + "，发送本轮文字、所附文本和近期会话。工作目录为 " + workspace);
+    if (store.turnId !== turn) return "";
+    if (!allowed) throw new Error("已取消本地引擎调用");
+    subscriptions.push(await api.onTeamTaskLog(event => {
+      if (event.team_id !== teamId || event.task_id !== taskId || store.turnId !== turn) return;
+      if (event.stderr) {
+        diagnostics = (diagnostics + event.line).slice(-1200);
+        return;
+      }
+      result += (event.delta || !result ? "" : "\n") + event.line;
+      if (renderTimer === undefined) {
+        renderTimer = window.setTimeout(() => {
+          renderTimer = undefined;
+          if (store.turnId === turn) store.streamText = result;
+        }, 50);
+      }
+    }));
+    subscriptions.push(await api.onTeamTaskDone(event => {
+      if (event.team_id !== teamId || event.task_id !== taskId) return;
+      finished = true;
+      if (event.ok && result.trim()) settle(result);
+      else fail(new Error([event.error || "本地引擎未返回文本", diagnostics].filter(Boolean).join("\n")));
+    }));
+    if (store.turnId !== turn) return "";
+    const current = messages[messages.length - 1]?.content ?? "";
+    const recent = messages.slice(-13, -1).map(m => m.role + "\n" + m.content).join("\n\n").slice(-24000);
+    const started = await api.teamRunWorker({
+      teamId, taskId, cliId: engine.id, role: "EasyIDE 编程助手",
+      prompt: recent ? "【近期对话】\n" + recent + "\n\n【本轮请求】\n" + current : current,
+      expectedCommand: command, expectedRoot: workspace,
+    });
+    worker = started.run_id;
+    if (store.turnId !== turn) cancel();
+    return await response;
+  } finally {
+    if (store.cancelLocal === cancel) store.cancelLocal = null;
+    window.clearTimeout(renderTimer);
+    subscriptions.forEach(unlisten => unlisten());
+  }
+}
+
 /** 完整长轮次 Harness 循环执行器（从 stores/agent.ts 剥离到懒加载模块，节省首屏 JS） */
 export async function executeAgentTurn(
   store: AgentStore,
   userText: string,
   opts?: AgentRunOptions,
 ): Promise<void> {
+  const turn = store.turnId;
+  const workspace = useVaultStore().root;
   const ctx = store.contextSelection;
   store.contextSelection = null;
   const built = await buildTurnInput(userText, opts, ctx);
+  if (turn !== store.turnId || workspace !== useVaultStore().root) return;
   if (store.items.length === 0) {
     const firstTitle =
       built.display ||
@@ -685,10 +762,19 @@ export async function executeAgentTurn(
     images: built.images.length ? built.images : undefined,
   });
 
+  if (store.localEngine) {
+    const reply = await localReply(store, prepareContextMessages(store.items));
+    if (turn === store.turnId && reply) {
+      store.items.push({ role: "assistant", content: reply });
+      await store.saveSession();
+    }
+    return;
+  }
+
   const system = await buildAgentSystemPrompt();
   let finished = false;
   for (let i = 0; i < MAX_LOOP; i++) {
-    if (store.stopped) break;
+    if (turn !== store.turnId || store.stopped) break;
     store.activeStep = { step: i + 1, max: MAX_LOOP, tool: "" };
     store.streamThinking = "";
     store.streamText = "";
@@ -696,7 +782,7 @@ export async function executeAgentTurn(
     const text = await store.streamOnce(messages, system);
     const thinking = store.streamThinking.trim();
     store.streamThinking = "";
-    if (store.stopped) break;
+    if (turn !== store.turnId || store.stopped) break;
     const call = parseToolCall(text);
     if (!call) {
       store.items.push({
@@ -712,7 +798,7 @@ export async function executeAgentTurn(
     let rejected = false;
     if (call.tool === "run_command") {
       const ok = await store.gateCommand(call.args.command ?? "", call.thought);
-      if (store.stopped) break;
+      if (turn !== store.turnId || store.stopped) break;
       if (!ok) {
         obs = "用户拒绝了该命令的执行。请调整方案或询问用户。";
         rejected = true;
@@ -751,13 +837,14 @@ export async function executeAgentTurn(
         call.args.replacement ?? "",
         replaceAll,
       );
+      if (turn !== store.turnId) break;
       if (!patch.ok) {
         obs = patch.error;
         rejected = true;
       } else {
         store.error = "";
         const ok = await store.gateEdit(targetPath, patch.newContent, desc);
-        if (store.stopped) break;
+        if (turn !== store.turnId || store.stopped) break;
         if (!ok) {
           obs = store.error
             ? `修改文件失败：${store.error}`
@@ -773,7 +860,7 @@ export async function executeAgentTurn(
       const desc = call.args.description || call.thought;
       store.error = "";
       const ok = await store.gateEdit(targetPath, newContent, desc);
-      if (store.stopped) break;
+      if (turn !== store.turnId || store.stopped) break;
       if (!ok) {
         obs = store.error
           ? `写入文件失败：${store.error}`
@@ -792,9 +879,10 @@ export async function executeAgentTurn(
         mode: call.args.mode === "sequential" ? "sequential" : "parallel",
         tasks: rawTasks,
       });
+      if (turn !== store.turnId) break;
       call.args._team_id = team.id;
       const ok = await store.gateTeam(team.id, call.thought);
-      if (store.stopped) break;
+      if (turn !== store.turnId || store.stopped) break;
       if (!ok) {
         obs = `[team_id:${team.id}] 用户取消了多 Agent 团队启动。请调整分工方案或改为单 Agent 处理。`;
         rejected = true;
@@ -811,7 +899,7 @@ export async function executeAgentTurn(
         await Promise.race([runPromise, detachPromise]);
         store._detachTeamWait = null;
         store.runningTeamId = "";
-        if (store.stopped) break;
+        if (turn !== store.turnId || store.stopped) break;
         obs = detached
           ? `[team_id:${team.id}] 多 Agent 团队「${team.title}」已转入后台继续执行，可在卡片或「团队」页签实时查看。`
           : teamStore.buildAgentObservation(team.id);
@@ -819,6 +907,7 @@ export async function executeAgentTurn(
     } else {
       obs = await execReadOnlyTool(call.tool, call.args);
     }
+    if (turn !== store.turnId) break;
     store.items.push({
       role: "assistant",
       content: text,
@@ -834,6 +923,7 @@ export async function executeAgentTurn(
     store.streamText = "";
     store.streamThinking = "";
   }
+  if (turn !== store.turnId) return;
   if (!finished && !store.stopped) {
     store.hitLoopLimit = true;
   }
@@ -843,8 +933,11 @@ export async function executeAgentTurn(
 /** `/compact` 上下文压缩执行器 */
 export async function executeAgentCompact(store: AgentStore): Promise<void> {
   const req = buildCompactSummaryRequest(store.items);
-  const summary = await store.streamOnce(req.messages, req.system);
-  if (store.stopped || !summary.trim()) return;
+  const turn = store.turnId;
+  const summary = store.localEngine
+    ? await localReply(store, [...req.messages, { role: "user", content: req.system }])
+    : await store.streamOnce(req.messages, req.system);
+  if (turn !== store.turnId || store.stopped || !summary.trim()) return;
   const oldCount = store.items.length;
   store.items = [
     {

@@ -203,27 +203,27 @@
     <!-- 2. 内置 AI CLI 快捷接入（Claude Code / Codex / Gemini CLI / 自定义） -->
     <div class="ai-local">
       <div class="ai-local-head">
-        <span class="ai-local-title">本机 AI CLI 快捷接入</span>
+        <span class="ai-local-title">本机 CLI 与 ACP 代理</span>
         <button class="ai-sm-btn" :disabled="cliLoading" @click="refreshClis">
           <Icon name="refresh-cw" :size="11" /> {{ cliLoading ? "扫描中…" : "重新扫描" }}
         </button>
       </div>
       <p class="ai-local-tip">
-        自动探测本机 Claude Code / Codex / Gemini CLI / OpenCode / Aider 与自定义 CLI，既可在集成终端直接启动，也可在右侧 AI 面板的「团队」中并行/串行调度完成多角色协作任务。
+        在右侧 AI 面板选择本机 CLI 或 ACP 代理直接对话，也可为团队成员分配不同引擎。ACP 使用标准输入输出，请填写已登录的代理启动命令和参数。
       </p>
       <div class="ai-cli-list">
         <div v-for="c in cliList" :key="c.id" class="ai-cli-card">
           <div class="ai-cli-item">
             <span class="ai-prof-dot" :class="{ 'is-ok': c.found }" />
             <div class="ai-cli-info">
-              <span class="ai-cli-name">{{ c.name }}</span>
+              <span class="ai-cli-name">{{ c.name }}{{ c.acp ? " · ACP" : "" }}</span>
               <span class="ai-cli-path">{{ c.found ? c.path : c.install_hint || "未在 PATH 检测到" }}</span>
               <span class="ai-cli-tpl">调度模板：{{ c.task_template || c.command }}</span>
             </div>
             <button class="ai-sm-btn" title="自定义非交互团队调度命令模板" @click="toggleEditTpl(c)">
               {{ editingTplId === c.id ? "收起" : "模板" }}
             </button>
-            <button v-if="c.found" class="ai-sm-btn" @click="runCliInTerm(c)">终端启动</button>
+            <button v-if="c.found && !c.acp" class="ai-sm-btn" @click="runCliInTerm(c)">终端启动</button>
             <button v-else-if="c.install_hint" class="ai-sm-btn" @click="copyInstallCmd(c.install_hint)">复制安装</button>
             <button v-if="c.custom" class="ai-del-btn" title="移除自定义 CLI" @click="removeCustomCli(c.id)">
               <Icon name="x" :size="12" />
@@ -233,7 +233,7 @@
             <input
               v-model="editingTplVal"
               type="text"
-              placeholder="如 claude -p（走 stdin）或 my-cli -p {prompt} 或 aider --message-file {prompt_file}"
+               :placeholder="c.acp ? 'ACP 启动命令和参数' : '如 claude -p 或 my-cli -p {prompt}'"
               @keydown.enter.prevent="saveCliTpl(c)"
             />
             <button class="ai-sm-btn" @click="saveCliTpl(c)">保存</button>
@@ -241,9 +241,13 @@
         </div>
       </div>
       <div class="ai-cli-add">
+        <select v-model="newProtocol" aria-label="本机接入方式">
+          <option value="cli">CLI</option>
+          <option value="acp">ACP stdio</option>
+        </select>
         <input v-model="newCliName" type="text" placeholder="名称（如 Qwen）" />
         <input v-model="newCliCmd" type="text" placeholder="命令（如 qwen）" />
-        <input v-model="newCliTpl" type="text" placeholder="团队调度模板（可选，支持 {prompt}）" />
+        <input v-model="newCliTpl" type="text" :placeholder="newProtocol === 'acp' ? '启动参数（可选）' : '调度模板（可选，支持 {prompt}）'" />
         <button class="emd-btn" :disabled="!newCliCmd.trim()" @click="addCustomCli">添加</button>
       </div>
     </div>
@@ -698,6 +702,7 @@ async function test() {
 // ---- AI CLI 探测与自定义管理 ----
 const cliList = ref<AiCliStatus[]>([]);
 const cliLoading = ref(false);
+const newProtocol = ref("cli");
 const newCliName = ref("");
 const newCliCmd = ref("");
 const newCliTpl = ref("");
@@ -761,8 +766,9 @@ async function addCustomCli() {
     id: `cli-${Date.now().toString(36)}`,
     name: newCliName.value.trim() || command.split(/\s+/)[0],
     command,
-    args: "",
-    task_template: newCliTpl.value.trim(),
+    acp: newProtocol.value === "acp",
+    args: newProtocol.value === "acp" ? newCliTpl.value.trim() : "",
+    task_template: newProtocol.value === "acp" ? "" : newCliTpl.value.trim(),
   });
   newCliName.value = "";
   newCliCmd.value = "";
@@ -1117,10 +1123,13 @@ onMounted(() => {
 }
 .ai-cli-add {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin-top: 8px;
 }
 .ai-cli-add input {
+  flex: 1 1 120px;
+  min-width: 0;
   height: 26px;
   font-size: var(--font-ui-smaller);
 }

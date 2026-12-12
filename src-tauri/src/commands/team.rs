@@ -5,6 +5,8 @@
 //! - 复用危险命令硬拦截与进程树清理（退出应用时自动终止残留子进程）；
 //! - 团队历史与任务完成状态持久化于 `<工作区>/.easyide/teams.json`。
 
+mod acp;
+
 use crate::config;
 use crate::state::AppState;
 use crate::toolchain;
@@ -316,7 +318,7 @@ pub(crate) struct WorkerInvocation {
 }
 
 /// 轻量命令行分词（保留双引号/单引号内部空格，不经过 shell 解释）
-fn split_cmd_tokens(input: &str) -> Vec<String> {
+pub(super) fn split_cmd_tokens(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -379,7 +381,8 @@ pub(crate) fn resolve_worker_invocation(
     let first = &tokens[0];
     let cmd_head = cli.command.split_whitespace().next().unwrap_or("");
     let program = if !cli.path.is_empty()
-        && (first.eq_ignore_ascii_case(cmd_head)
+        && (first.eq_ignore_ascii_case(&cli.command)
+            || first.eq_ignore_ascii_case(cmd_head)
             || Path::new(first)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -406,7 +409,12 @@ pub(crate) fn resolve_worker_invocation(
         args.push(s);
     }
 
-    let display = if use_stdin {
+    if cli.acp && !use_stdin {
+        return Err("ACP 通过 stdio 传输消息，请移除提示词占位符".into());
+    }
+    let display = if cli.acp {
+        format!("{} (ACP stdio)", raw_tpl)
+    } else if use_stdin {
         format!("{} (stdin 传入任务)", raw_tpl)
     } else {
         raw_tpl
@@ -421,24 +429,42 @@ pub(crate) fn resolve_worker_invocation(
     })
 }
 
+// 每个任务只修改自己的设置快照，团队记录中只保存档案 ID 和模型名。
+fn api_engine(settings: &mut config::AppSettings, id: &str) -> Result<Option<String>, String> {
+    if let Some(route) = id.strip_prefix("profile:") {
+        let (profile_id, model): (String, String) = serde_json::from_str(route)
+            .map_err(|_| "接口档案标识无效".to_string())?;
+        let p = settings.ai_profiles.iter().find(|p| p.id == profile_id)
+            .ok_or("接口档案已移除，请重新选择模型")?;
+        if model.is_empty() || (model != p.model && !p.models.contains(&model)) {
+            return Err("模型已从接口档案移除，请重新选择".into());
+        }
+        settings.local_llm_enabled = false;
+        settings.ai_base_url = p.base_url.clone();
+        settings.ai_provider = p.provider.clone();
+        settings.ai_api_key = p.api_key.clone();
+        settings.ai_model = model;
+        return Ok(Some(format!("{} · {}", p.name, settings.ai_model)));
+    }
+    if id == "builtin-local" {
+        settings.local_llm_enabled = true;
+    } else if id != "builtin-api" {
+        return Ok(None);
+    }
+    if settings.local_llm_enabled {
+        Ok(Some(format!("本地模型 · {}", settings.local_llm_model)))
+    } else {
+        Ok(Some(format!("{} · {}", settings.ai_provider, settings.ai_model)))
+    }
+}
+
 /// 预览某个引擎的实际调度命令（用于内联确认门展示）
 #[tauri::command]
 pub fn team_preview_command(app: AppHandle, cli_id: String) -> Result<String, String> {
-    if cli_id == "builtin-api" {
-        let s = config::load_settings(&app);
-        if s.local_llm_enabled {
-            let m = if s.local_llm_model.trim().is_empty() {
-                "Ollama"
-            } else {
-                s.local_llm_model.trim()
-            };
-            return Ok(format!("内置本地模型 ({})", m));
-        }
-        let p = if s.ai_provider == "anthropic" { "Anthropic" } else { "OpenAI" };
-        let m = if s.ai_model.trim().is_empty() { "default" } else { s.ai_model.trim() };
-        return Ok(format!("内置 AI 接口 ({} · {})", p, m));
+    let mut settings = config::load_settings(&app);
+    if let Some(label) = api_engine(&mut settings, &cli_id)? {
+        return Ok(label);
     }
-    let settings = config::load_settings(&app);
     let clis = super::ai::detect_ai_clis(&settings.ai_custom_clis, &settings.ai_cli_templates);
     let cli = clis
         .into_iter()
@@ -459,6 +485,8 @@ pub fn team_run_worker(
     prompt: String,
     role: String,
     context_summary: Option<String>,
+    expected_command: Option<String>,
+    expected_root: Option<String>,
 ) -> Result<TeamWorkerStarted, String> {
     let root = {
         let guard = state.vault.lock().map_err(|_| "工作区锁异常".to_string())?;
@@ -466,6 +494,16 @@ pub fn team_run_worker(
             return Err("尚未打开工作区".into());
         };
         vc.root.clone()
+    };
+
+    if expected_root.as_deref().is_some_and(|path| Path::new(path) != root) {
+        return Err("工作区已切换，请重新发送".into());
+    }
+    let check_preview = |command: &str| -> Result<(), String> {
+        if expected_command.as_deref().is_some_and(|preview| preview != command) {
+            return Err("引擎配置已变化，请重新预览".into());
+        }
+        Ok(())
     };
 
     let full_prompt = match context_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -476,15 +514,15 @@ pub fn team_run_worker(
         None => format!("【你的角色】{}\n【任务要求】\n{}", role, prompt),
     };
 
-    let settings = config::load_settings(&app);
+    let mut settings = config::load_settings(&app);
     let run_id = WORKER_SEQ.fetch_add(1, Ordering::Relaxed);
 
     // 路径 1：内置 API Agent（OpenAI / Anthropic / 本地 Ollama）
-    if cli_id == "builtin-api" {
+    if let Some(cmd_label) = api_engine(&mut settings, &cli_id)? {
+        check_preview(&cmd_label)?;
         if !settings.local_llm_enabled && settings.ai_api_key.trim().is_empty() {
             return Err("内置 AI 尚未配置 API Key 或本地模型，请先在「设置 → AI」配置".into());
         }
-        let cmd_label = team_preview_command(app.clone(), cli_id)?;
         let cancel = Arc::new(AtomicBool::new(false));
         insert_cancel(run_id, cancel.clone());
 
@@ -599,6 +637,12 @@ pub fn team_run_worker(
             "未在本机 PATH 检测到「{}」（{}），请先安装或在「设置 → AI」检查路径",
             cli.name, cli.command
         ));
+    }
+
+    let inv = resolve_worker_invocation(&cli, "", None)?;
+    check_preview(&inv.display)?;
+    if cli.acp {
+        return acp::start(app, root, inv, run_id, team_id, task_id, full_prompt);
     }
 
     // 按需生成临时提示词文件（如 Aider --message-file）
@@ -748,6 +792,9 @@ pub fn team_kill_worker(run_id: u32) -> Result<(), String> {
     {
         flag.store(true, Ordering::Relaxed);
     }
+    if acp::is_running(run_id) {
+        return Ok(());
+    }
     let pid = LIVE_PIDS
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -764,8 +811,26 @@ mod tests {
     use super::*;
     use crate::commands::ai::AiCliStatus;
 
+    #[test]
+    fn api_routes_are_isolated_and_validate_models() {
+        let mut base = config::AppSettings::default();
+        base.local_llm_enabled = true;
+        base.ai_profiles.push(config::AiProfile {
+            id: "test".into(), name: "Demo".into(), provider: "anthropic".into(),
+            model: "alpha".into(), models: vec!["beta".into()], ..Default::default()
+        });
+        let mut copy = base.clone();
+        assert!(api_engine(&mut copy, r#"profile:["test","beta"]"#).unwrap().is_some());
+        assert!(!copy.local_llm_enabled);
+        assert_eq!(copy.ai_model, "beta");
+        assert_eq!(copy.ai_provider, "anthropic");
+        assert!(base.local_llm_enabled);
+        assert!(api_engine(&mut copy, r#"profile:["test","unknown"]"#).is_err());
+    }
+
     fn mock_cli(id: &str, cmd: &str, tpl: &str, path: &str) -> AiCliStatus {
         AiCliStatus {
+            acp: false,
             id: id.into(),
             name: id.into(),
             command: cmd.into(),

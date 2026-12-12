@@ -151,6 +151,7 @@ pub struct AiProfile {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct AiCliItem {
+    pub acp: bool,
     pub id: String,
     pub name: String,
     /// 启动命令（如 `claude`、`codex` 或自定义脚本）

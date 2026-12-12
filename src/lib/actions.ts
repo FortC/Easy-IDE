@@ -35,7 +35,7 @@ export async function openDailyNote(date = new Date()) {
       try {
         const { api } = await import("../ipc/tauri");
         const raw = await api.readTextFile(tpl.path);
-        content = applyTemplateVars(raw, name);
+        content = applyTemplateVars(raw, name, date);
       } catch {
         content = "";
       }

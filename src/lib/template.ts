@@ -21,8 +21,7 @@ export async function listTemplates(): Promise<TemplateFile[]> {
   }
 }
 
-export function applyTemplateVars(text: string, title: string): string {
-  const now = new Date();
+export function applyTemplateVars(text: string, title: string, now = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return text
     .replace(/\{\{title\}\}/gi, title)

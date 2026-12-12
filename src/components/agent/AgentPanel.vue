@@ -39,6 +39,7 @@
       </select>
       <button
         ref="quickBtn"
+        :disabled="agent.streaming"
         class="ag-engine-btn"
         :class="{ 'is-open': quickOpen }"
         title="切换模型、接口档案（含 CC Switch 导入）或启动本机 AI CLI"
@@ -70,7 +71,9 @@
           <span><code>/</code> 调用本机与项目技能</span>
           <span><code>@</code> 引用代码或笔记 (.md)</span>
           <span>左侧树 / 笔记右键或拖拽加入对话</span>
-          <span><code>Ctrl+V</code> 直接粘贴截图识图</span>
+          <span v-if="agent.localEngine?.acp">ACP 文本对话，代理权限请求会自动拒绝</span>
+          <span v-else-if="agent.localEngine">确认后将文字与近期对话发送给本机 CLI</span>
+          <span v-else><code>Ctrl+V</code> 直接粘贴截图识图</span>
         </div>
       </div>
       <template v-for="(it, i) in agent.items" :key="i">
@@ -264,10 +267,11 @@ const thinkingLabel = computed(() => {
 });
 
 const engineConfigured = computed(
-  () => settings.data.local_llm_enabled || !!settings.data.ai_api_key?.trim(),
+  () => !!agent.localEngine || settings.data.local_llm_enabled || !!settings.data.ai_api_key?.trim(),
 );
 
 const activeEngineLabel = computed(() => {
+  if (agent.localEngine) return agent.localEngine.name + (agent.localEngine.acp ? " · ACP" : "");
   if (settings.data.local_llm_enabled) return settings.data.local_llm_model || "本地";
   const m = settings.data.ai_model || "";
   if (m) return m.length > 18 ? m.slice(0, 18) + "…" : m;

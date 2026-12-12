@@ -57,6 +57,16 @@ const LANGS: Record<string, CodeLangSpec> = {
     icon: "file-code",
     load: async () => [(await import("@codemirror/lang-javascript")).javascript({ jsx: true })],
   },
+  go: {
+    id: "go",
+    icon: "file-code",
+    load: async () => [StreamLanguage.define(asMode((await import("@codemirror/legacy-modes/mode/go")).go))],
+  },
+  vue: {
+    id: "vue",
+    icon: "file-code",
+    load: async () => [(await import("@codemirror/lang-vue")).vue()],
+  },
   python: {
     id: "python",
     icon: "file-code",
@@ -149,7 +159,8 @@ const EXT_MAP: Record<string, keyof typeof LANGS> = {
   ino: "cpp",
   html: "html",
   htm: "html",
-  vue: "html",
+  vue: "vue",
+  go: "go",
   svelte: "html",
   astro: "html",
   css: "css",
@@ -172,7 +183,7 @@ const EXT_MAP: Record<string, keyof typeof LANGS> = {
 /** 直接可编辑的纯文本扩展名（无高亮，但有行号/等宽字体） */
 const PLAIN_EXTS = new Set([
   "txt", "log", "log4j", "md5", "csv", "diff", "patch", "bat", "cmd", "ps1", "gradle", "kts",
-  "kt", "groovy", "rs", "go", "rb", "php", "cs", "swift", "dart", "lua", "scala", "clj",
+  "kt", "groovy", "rs", "rb", "php", "cs", "swift", "dart", "lua", "scala", "clj",
   "gitignore", "gitattributes", "editorconfig", "npmrc", "nvmrc", "dockerignore", "mvn", "pro", "lock",
 ]);
 
@@ -203,7 +214,7 @@ export function isTextEditable(path: string): boolean {
   if (e && PLAIN_EXTS.has(e)) return true;
   const name = (path.replace(/\\/g, "/").split("/").pop() || "").toLowerCase();
   if (name.startsWith(".") && !name.slice(1).includes(".")) return true;
-  return ["dockerfile", "makefile", "license", "readme", "changelog", "jenkinsfile"].includes(name);
+  return ["go.mod", "go.work", "go.sum", "dockerfile", "makefile", "license", "readme", "changelog", "jenkinsfile"].includes(name);
 }
 
 /** 文件树 / 标签页图标 */

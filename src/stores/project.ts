@@ -7,6 +7,8 @@ export const useProjectStore = defineStore("project", {
   state: () => ({
     model: null as ProjectModel | null,
     loaded: false,
+    scanId: 0,
+    error: "",
   }),
   getters: {
     /** 动作 → 探测建议命令（无则空串） */
@@ -15,12 +17,18 @@ export const useProjectStore = defineStore("project", {
   },
   actions: {
     async refresh() {
+      const request = ++this.scanId;
+      this.loaded = false;
+      this.model = null;
+      this.error = "";
       try {
-        this.model = await api.projectDetect();
-      } catch {
-        this.model = null;
+        const snapshot = await api.projectDetect();
+        if (request === this.scanId) this.model = snapshot;
+      } catch (error) {
+        if (request === this.scanId) this.error = String(error);
+      } finally {
+        if (request === this.scanId) this.loaded = true;
       }
-      this.loaded = true;
     },
   },
 });

@@ -1132,6 +1132,7 @@ pub async fn ai_import_local_configs(
 
 #[derive(serde::Serialize, Clone, Debug)]
 pub struct AiCliStatus {
+    pub acp: bool,
     pub id: String,
     pub name: String,
     pub command: String,
@@ -1223,11 +1224,11 @@ pub(crate) fn detect_ai_clis(
 ) -> Vec<AiCliStatus> {
     // (id, 显示名, 命令, 安装提示, 默认非交互团队调度模板)
     let builtins: &[(&str, &str, &str, &str, &str)] = &[
-        ("claude", "Claude Code", "claude", "npm i -g @anthropic-ai/claude-code", "claude -p"),
-        ("codex", "Codex CLI", "codex", "npm i -g @openai/codex", "codex exec -"),
-        ("gemini", "Gemini CLI", "gemini", "npm i -g @google/gemini-cli", "gemini -p \"\""),
-        ("opencode", "OpenCode", "opencode", "npm i -g opencode-ai", "opencode run {prompt}"),
-        ("aider", "Aider", "aider", "pip install aider-chat", "aider --message-file {prompt_file} --yes --no-auto-commits"),
+        ("claude", "Claude Code", "claude", "npm i -g @anthropic-ai/claude-code", "claude -p --tools \"\""),
+        ("codex", "Codex CLI", "codex", "npm i -g @openai/codex", "codex exec --sandbox read-only -"),
+        ("gemini", "Gemini CLI", "gemini", "npm i -g @google/gemini-cli", "gemini --approval-mode plan -p \"\""),
+        ("opencode", "OpenCode", "opencode", "npm i -g opencode-ai", "opencode run --agent plan"),
+        ("aider", "Aider", "aider", "pip install aider-chat", "aider --chat-mode ask --message-file {prompt_file} --no-auto-commits"),
     ];
     let mut out: Vec<AiCliStatus> = Vec::with_capacity(builtins.len() + custom.len());
     for (id, name, cmd, hint, default_tpl) in builtins {
@@ -1247,7 +1248,23 @@ pub(crate) fn detect_ai_clis(
             found: hit.is_some(),
             path: hit.unwrap_or_default(),
             install_hint: (*hint).into(),
+            acp: false,
             custom: false,
+        });
+    }
+    // ACP 和普通非交互 CLI 入口分开探测，只有已安装的适配器出现在列表。
+    for (id, name, bin, args) in [
+        ("opencode-acp", "OpenCode", "opencode", "acp"),
+        ("codex-acp", "Codex", "codex-acp", ""),
+        ("claude-agent-acp", "Claude Agent", "claude-agent-acp", ""),
+    ] {
+        let Some(path) = find_cli_on_system(bin) else { continue };
+        let template = template_overrides.get(id).filter(|s| !s.trim().is_empty())
+            .cloned().unwrap_or_else(|| format!("{} {}", bin, args).trim().to_owned());
+        out.push(AiCliStatus {
+            id: id.into(), name: name.into(), command: bin.into(), args: args.into(),
+            path, found: true, task_template: template, install_hint: String::new(),
+            acp: true, custom: false,
         });
     }
     for item in custom {
@@ -1255,14 +1272,24 @@ pub(crate) fn detect_ai_clis(
         if cmd_str.is_empty() {
             continue;
         }
-        let bin = cmd_str.split_whitespace().next().unwrap_or(cmd_str);
+        let tokens = super::team::split_cmd_tokens(cmd_str);
+        let bin = if std::path::Path::new(cmd_str).is_file() {
+            cmd_str
+        } else {
+            tokens.first().map(String::as_str).unwrap_or(cmd_str)
+        };
         let hit = find_cli_on_system(bin);
+        let executable = if bin == cmd_str && bin.contains(' ') {
+            format!("\"{}\"", bin)
+        } else {
+            cmd_str.to_string()
+        };
         let tpl = if !item.task_template.trim().is_empty() {
             item.task_template.trim().to_string()
         } else if !item.args.trim().is_empty() {
-            format!("{} {}", cmd_str, item.args.trim())
+            format!("{} {}", executable, item.args.trim())
         } else {
-            cmd_str.to_string()
+            executable
         };
         out.push(AiCliStatus {
             id: if item.id.is_empty() {
@@ -1281,6 +1308,7 @@ pub(crate) fn detect_ai_clis(
             found: hit.is_some(),
             path: hit.unwrap_or_default(),
             install_hint: String::new(),
+            acp: item.acp,
             custom: true,
         });
     }
@@ -1294,6 +1322,7 @@ mod tests {
     #[test]
     fn detect_ai_clis_includes_builtins_and_custom() {
         let custom = vec![config::AiCliItem {
+            acp: false,
             id: "my-cli".into(),
             name: "My AI".into(),
             command: "nonexistent-ai-cli-xyz".into(),
@@ -1302,9 +1331,10 @@ mod tests {
         }];
         let overrides = std::collections::HashMap::new();
         let list = detect_ai_clis(&custom, &overrides);
-        assert!(list.iter().any(|c| c.id == "claude" && !c.custom && c.task_template == "claude -p"));
-        assert!(list.iter().any(|c| c.id == "codex" && !c.custom && c.task_template == "codex exec -"));
+        assert!(list.iter().any(|c| c.id == "claude" && !c.custom && c.task_template == "claude -p --tools \"\""));
+        assert!(list.iter().any(|c| c.id == "codex" && !c.custom && c.task_template == "codex exec --sandbox read-only -"));
         assert!(list.iter().any(|c| c.id == "gemini" && !c.custom));
+        assert!(list.iter().any(|c| c.id == "aider" && c.task_template.contains("--chat-mode ask") && !c.task_template.contains("--yes")));
         let mine = list.iter().find(|c| c.id == "my-cli").unwrap();
         assert!(mine.custom);
         assert!(!mine.found);

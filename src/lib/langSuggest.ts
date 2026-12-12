@@ -18,6 +18,7 @@ export type LangGroup =
   | "css"
   | "xml"
   | "sql"
+  | "go"
   | "py"
   | "rust"
   | "cpp"
@@ -43,6 +44,7 @@ export function detectLangGroup(path: string): LangGroup {
   if (ext === "css" || ext === "scss" || ext === "less") return "css";
   if (ext === "xml" || ext === "pom" || ext === "xsd" || ext === "wsdl") return "xml";
   if (ext === "sql") return "sql";
+  if (ext === "go") return "go";
   if (ext === "py" || ext === "pyw") return "py";
   if (ext === "rs") return "rust";
   if (["c", "h", "cpp", "hpp", "cc", "cxx", "hh"].includes(ext)) return "cpp";
@@ -475,7 +477,35 @@ const JS_MEMBERS: Record<string, RichItem[]> = {
 
 // ==================== 其他语言词典（Python / SQL / XML-Maven / HTML / CSS / Rust / C++ / Shell） ====================
 
+function template(label: string, detail: string, apply: string): RichItem {
+  return { label, type: "text", detail, apply, isSnippet: true, boost: 18 };
+}
+
+const GO_ITEMS: RichItem[] = [
+  ...kwList(["package", "import", "func", "var", "const", "type", "struct", "interface", "map", "chan",
+    "go", "defer", "select", "case", "default", "fallthrough", "range", "return", "for", "break", "continue",
+    "switch", "if", "else", "goto", "nil", "true", "false", "make", "append", "len", "cap", "close"], "Go"),
+  template("gomain", "Go 程序入口", "package main\n\nfunc main() {\n\t${1}\n}"),
+  template("iferr", "Go 错误处理", "if err != nil {\n\t${1:return err}\n}"),
+  template("gofunc", "Go 函数", "func ${1:Name}(${2}) ${3:error} {\n\t${4:return nil}\n}"),
+  template("gotest", "Go 测试函数", "func Test${1:Example}(t *testing.T) {\n\t${2}\n}"),
+];
+
+const VUE_SNIPPETS = [
+  template("vuesfc", "Vue 3 单文件组件", '<script setup lang="ts">\n${1}\n</script>\n\n<template>\n\t<div>${2}</div>\n</template>\n\n<style scoped>\n${3}\n</style>'),
+  template("vprops", "Vue 组件属性", "const props = defineProps<{ ${1:title}: ${2:string} }>()"),
+  template("vemits", "Vue 组件事件", "const emit = defineEmits<{ ${1:change}: [value: ${2:string}] }>()"),
+];
+
+const REACT_SNIPPETS = [
+  template("rfc", "React 函数组件", "export default function ${1:Component}() {\n\treturn <div>${2}</div>;\n}"),
+  template("rstate", "React 状态", "const [${1:value}, ${2:setValue}] = useState(${3:null});"),
+  template("reffect", "React 副作用和清理", "useEffect(() => {\n\t${1}\n\treturn () => {\n\t\t${2}\n\t};\n}, [${3}]);"),
+];
+
 const PY_ITEMS: RichItem[] = [
+  template("fastapi", "FastAPI 服务入口", 'from fastapi import FastAPI\n\napp = FastAPI()\n\n@app.get("/${1:health}")\nasync def ${2:health}():\n    return {"status": "ok"}'),
+  template("pytest", "pytest 测试函数", "def test_${1:example}():\n    assert ${2:result} == ${3:expected}"),
   ...kwList([
     "def", "class", "return", "yield", "import", "from", "as", "if", "elif", "else", "for",
     "while", "break", "continue", "pass", "try", "except", "finally", "raise", "with", "lambda",
@@ -704,10 +734,13 @@ function langStaticItems(lang: LangGroup, filePath: string): RichItem[] {
   switch (lang) {
     case "java":
       return [...JAVA_SNIPPETS, ...JAVA_TYPES, ...JAVA_KEYWORDS];
+    case "go":
+      return GO_ITEMS;
     case "ts":
-      return [...JS_SNIPPETS, ...JS_TYPES, ...JS_KEYWORDS, ...TS_EXTRA_KEYWORDS];
-    case "js":
-      return [...JS_SNIPPETS, ...JS_TYPES, ...JS_KEYWORDS];
+    case "js": {
+      const components = /\.[jt]sx$/i.test(filePath) ? REACT_SNIPPETS : [];
+      return [...components, ...JS_SNIPPETS, ...JS_TYPES, ...JS_KEYWORDS, ...(lang === "ts" ? TS_EXTRA_KEYWORDS : [])];
+    }
     case "py":
       return PY_ITEMS;
     case "sql":
@@ -715,7 +748,7 @@ function langStaticItems(lang: LangGroup, filePath: string): RichItem[] {
     case "xml":
       return /pom\.xml$/i.test(filePath) ? MAVEN_XML_ITEMS : MAVEN_XML_ITEMS.slice(3);
     case "html":
-      return [...HTML_VUE_ITEMS, ...JS_KEYWORDS];
+      return [...(/\.vue$/i.test(filePath) ? VUE_SNIPPETS : []), ...HTML_VUE_ITEMS, ...JS_KEYWORDS];
     case "css":
       return CSS_ITEMS;
     case "rust":

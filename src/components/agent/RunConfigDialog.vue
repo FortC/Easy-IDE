@@ -5,9 +5,11 @@
       <div class="rc-head">
         <Icon name="sliders" :size="14" class="rc-head-icon" />
         <span class="rc-head-title">{{ t("rc.title") }}</span>
-        <span v-if="store.modules.length" class="rc-head-badge">
-          {{ tf("rc.detectedMods", { n: store.modules.length }) }}
-        </span>
+        <button class="emd-btn rc-modules-btn" :aria-pressed="showModules" @click="showModules = !showModules">
+          <Icon name="layout-grid" :size="14" />
+          {{ showModules ? t("rc.backConfigs") : t("rc.services") }}
+          <span v-if="!showModules && catalog.length">{{ catalog.length }}</span>
+        </button>
         <button class="rc-close" :title="t('c.close')" @click="close">
           <Icon name="x" :size="14" />
         </button>
@@ -71,7 +73,7 @@
                 :key="item.id"
                 class="rc-item"
                 :class="{ 'is-active': item.id === activeId }"
-                @click="activeId = item.id"
+                @click="selectDraft(item.id)"
               >
                 <Icon
                   :name="item.kind === 'maven' ? 'package' : 'terminal'"
@@ -87,7 +89,41 @@
           </div>
         </aside>
 
-        <section v-if="active" class="rc-form">
+        <section v-if="showModules" class="rc-form rc-catalog">
+          <div class="rc-catalog-tools">
+            <input v-model="search" type="search" class="rc-input" :placeholder="t('rc.searchModules')" />
+            <button class="emd-btn" :disabled="scanning" @click="rescan">
+              <Icon name="refresh-cw" :size="13" />{{ t("tp2.refresh") }}
+            </button>
+          </div>
+          <p v-if="scanning" role="status">{{ t("rc.scanning") }}</p>
+          <p v-if="project.error" role="alert">{{ project.error }}</p>
+          <p v-if="project.model?.truncated" role="status">{{ t("rc.partialScan") }}</p>
+          <p v-if="!scanning && !filtered.length">{{ t("rc.noModules") }}</p>
+          <article v-for="item in filtered" :key="item.kind + '/' + item.path" class="rc-module">
+            <div class="rc-module-title">
+              <Icon :name="item.role === 'library' ? 'package' : 'terminal'" :size="14" />
+              <strong>{{ item.name }}</strong>
+              <span>{{ item.framework }} · {{ t("rc.role." + item.role) }}</span>
+              <span v-if="item.port" :class="{ 'rc-conflict': conflicts.has(item.port) }">
+                {{ item.port }} {{ conflicts.has(item.port) ? t("rc.samePort") : "" }}
+              </span>
+            </div>
+            <code>{{ item.path || "." }}</code>
+            <div v-if="item.dependencies.length" class="rc-dependencies">
+              <Icon name="layers" :size="12" />
+              <button v-for="dep in item.dependencies" :key="dep" class="emd-btn emd-btn-sm"
+                @click="search = dep">{{ dep }}</button>
+            </div>
+            <button v-for="task in item.tasks" :key="task.action" class="rc-task"
+              @click="addTask(item, task)">
+              <span>{{ t("rc.task." + task.action) }}</span>
+              <code>{{ task.command }}</code>
+              <Icon :name="findDraft(item, task) ? 'pencil' : 'plus'" :size="13" />
+            </button>
+          </article>
+        </section>
+        <section v-else-if="active" class="rc-form">
           <!-- 名称 & 类型 -->
           <div class="rc-row">
             <label class="rc-label">{{ t("rc.name") }}</label>
@@ -443,7 +479,7 @@
 
       <!-- 底栏：启动模式快速入口（含 JRebel Debug）+ 确定 / 取消 / 应用 -->
       <div class="rc-foot">
-        <div v-if="active" class="rc-launch-split">
+        <div v-if="active && !showModules" class="rc-launch-split">
           <button class="emd-btn rc-launch-btn" @click="saveAndLaunch(launchMode)">
             <Icon :name="launchIcon(launchMode)" :size="13" />
             <span>{{ launchLabel(launchMode) }}</span>
@@ -543,6 +579,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import Icon from "../common/Icon.vue";
 import { useRunConfigStore } from "../../stores/runConfigs";
+import { useProjectStore } from "../../stores/project";
 import { useUiStore } from "../../stores/ui";
 import { useVaultStore } from "../../stores/vault";
 import { api } from "../../ipc/tauri";
@@ -585,6 +622,9 @@ function createBlankConfig(
 }
 
 const store = useRunConfigStore();
+const project = useProjectStore();
+const showModules = ref(false);
+const search = ref("");
 const ui = useUiStore();
 const vault = useVaultStore();
 
@@ -696,7 +736,22 @@ function syncPropsFromText() {
   if (active.value) active.value.properties = linesToMap(propsText.value);
 }
 
-watch(activeId, () => syncTextsFromActive());
+watch(activeId, () => {
+  syncTextsFromActive();
+  if (active.value?.kind === "command") {
+    launchMode.value = "run";
+    javaOpen.value = false;
+    jrebelOpen.value = false;
+  } else {
+    javaOpen.value = true;
+    jrebelOpen.value = true;
+  }
+});
+
+function selectDraft(id: string) {
+  activeId.value = id;
+  showModules.value = false;
+}
 
 function moduleKindBadge(m: WorkspaceMavenModule): string {
   if (m.has_tomcat) return "WAR · tomcat7";
@@ -727,7 +782,7 @@ function toggleModMenu() {
 }
 
 function openModMenuIfEmpty() {
-  if (!active.value?.working_dir && store.modules.length > 0 && !modMenuOpen.value) {
+  if (active.value?.kind === "maven" && !active.value.working_dir && store.modules.length > 0 && !modMenuOpen.value) {
     toggleModMenu();
   }
 }
@@ -874,7 +929,7 @@ function addConfig(kind: "maven" | "command") {
   const defMod = store.modules.find((m) => m.suggested_goal) ?? store.modules[0] ?? null;
   const cfg = createBlankConfig(kind, defMod?.rel_path ?? "", kind === "maven" ? defMod : null);
   drafts.value.push(cfg);
-  activeId.value = cfg.id;
+  selectDraft(cfg.id);
 }
 
 function duplicateActive() {
@@ -889,7 +944,7 @@ function duplicateActive() {
     name: `${active.value.name} (2)`,
   };
   drafts.value.push(copy);
-  activeId.value = copy.id;
+  selectDraft(copy.id);
 }
 
 function removeActive() {
@@ -899,30 +954,137 @@ function removeActive() {
   activeId.value = drafts.value[Math.min(idx, drafts.value.length - 1)]?.id ?? "";
 }
 
+interface ModuleTask {
+  action: string;
+  command: string;
+}
+
+interface CatalogItem {
+  path: string;
+  name: string;
+  kind: string;
+  framework: string;
+  role: string;
+  port: number;
+  tasks: ModuleTask[];
+  dependencies: string[];
+}
+
+const scanning = computed(() => !project.loaded || store.modulesScanning);
+const catalog = computed(() => {
+  const model = project.model;
+  const items: CatalogItem[] = [];
+  const maven = new Map(store.modules.map(mod => [normRel(mod.rel_path), mod]));
+  for (const mod of model?.modules ?? []) {
+    const isMaven = mod.kind.startsWith("maven");
+    const pom = isMaven ? maven.get(mod.path) : undefined;
+    if (isMaven) maven.delete(mod.path);
+    const tasks: ModuleTask[] = [];
+    for (const task of model?.tasks ?? []) {
+      if (task.module !== mod.path || task.kind !== mod.kind) continue;
+      let command = task.suggest;
+      if (isMaven) {
+        command = command.replace(/^mvn /, "").replace(/ -DskipTests$/, "");
+        if (task.action === "run" && pom) command = pom.suggested_goal;
+      }
+      if (command) tasks.push({ action: task.action, command });
+    }
+    if (!tasks.length) continue;
+    items.push({
+      ...mod,
+      name: mod.kind === "node" && mod.entry ? mod.entry : mod.name,
+      framework: mod.framework || (pom ? moduleKindBadge(pom) : mod.kind),
+      role: pom?.suggested_goal ? "service" : mod.role,
+      dependencies: pom?.workspace_deps ?? mod.local_packages ?? [],
+      tasks,
+    });
+  }
+  // Maven 专用扫描器还支持更深的嵌套工程。
+  for (const [path, pom] of maven) {
+    if (pom.suggested_goal) {
+      items.push({ path, name: pom.name, kind: "maven", framework: moduleKindBadge(pom),
+        role: "service", port: 0, dependencies: pom.workspace_deps, tasks: [{ action: "run", command: pom.suggested_goal }] });
+    }
+  }
+  return items;
+});
+
+const filtered = computed(() => {
+  const query = search.value.trim().toLowerCase();
+  return catalog.value.filter(item =>
+    [item.path, item.name, item.framework, item.kind, t("rc.role." + item.role)]
+      .some(value => value.toLowerCase().includes(query)));
+});
+
+const conflicts = computed(() => {
+  const seen = new Set<number>();
+  const repeated = new Set<number>();
+  for (const { port } of catalog.value) {
+    if (port && seen.has(port)) repeated.add(port);
+    seen.add(port);
+  }
+  return repeated;
+});
+
+function findDraft(item: CatalogItem, task: ModuleTask) {
+  const kind = item.kind.startsWith("maven") ? "maven" : "command";
+  return drafts.value.find(cfg => cfg.kind === kind && normRel(cfg.working_dir) === item.path
+    && cfg.command.trim() === task.command);
+}
+
+function createTaskConfig(item: CatalogItem, task: ModuleTask) {
+  const isMaven = item.kind.startsWith("maven");
+  const config = createBlankConfig(isMaven ? "maven" : "command", item.path);
+  const duplicate = catalog.value.some(other => other !== item && other.name === item.name);
+  const name = duplicate ? (item.path || item.name) : item.name;
+  config.name = name + " [" + t("rc.task." + task.action) + "]";
+  config.command = task.command;
+  config.background = ["run", "preview", "storybook"].includes(task.action);
+  if (config.background && item.kind === "python") {
+    config.ready_pattern = "Application startup complete|Running on http|Starting development server";
+  }
+  if (config.background && item.kind === "node") {
+    config.ready_pattern = "Local:|ready in|Ready in|compiled successfully|Listening on";
+  }
+  config.skip_tests = isMaven && task.action !== "test";
+  config.jrebel_enabled = isMaven;
+  config.auto_rebel_xml = isMaven;
+  return config;
+}
+
+function addTask(item: CatalogItem, task: ModuleTask) {
+  const existing = findDraft(item, task);
+  const config = existing ?? createTaskConfig(item, task);
+  if (!existing) drafts.value.push(config);
+  selectDraft(config.id);
+}
+
+async function rescan() {
+  await Promise.all([store.scanModules(), project.refresh()]);
+}
+
 async function autoDiscover() {
+  if (discovering.value) return;
   discovering.value = true;
+  const workspace = vault.root;
   try {
-    await store.scanModules();
-    const runnable = store.modules.filter((m) => !!m.suggested_goal);
-    const existingKeys = new Set(
-      drafts.value.map((c) => `${normRel(c.working_dir)}|${c.command.trim()}`),
-    );
+    await rescan();
+    if (workspace !== vault.root) return;
     const created: RunConfig[] = [];
-    for (const m of runnable) {
-      const k = `${normRel(m.rel_path)}|${m.suggested_goal}`;
-      if (existingKeys.has(k)) continue;
-      existingKeys.add(k);
-      created.push(createBlankConfig("maven", m.rel_path, m));
+    for (const item of catalog.value) {
+      const task = item.tasks.find(candidate => candidate.action === "run");
+      if (!task || findDraft(item, task)) continue;
+      const cfg = createTaskConfig(item, task);
+      drafts.value.push(cfg);
+      created.push(cfg);
     }
     if (!created.length) {
+      showModules.value = true;
       ui.notify(t("rc.autoDiscoverNone"), "info");
       return;
     }
-    drafts.value.push(...created);
-    activeId.value = created[0].id;
+    selectDraft(created[0].id);
     ui.notify(tf("rc.autoDiscoverDone", { n: created.length }), "success");
-  } catch (e) {
-    ui.notify(String(e), "error");
   } finally {
     discovering.value = false;
   }
@@ -939,7 +1101,7 @@ async function importFromIdea() {
       return;
     }
     drafts.value.push(...cloneConfigs(fresh));
-    activeId.value = fresh[0].id;
+    selectDraft(fresh[0].id);
     ui.notify(tf("rc.importDone", { n: fresh.length }), "success");
   } catch (e) {
     ui.notify(String(e), "error");
@@ -1043,7 +1205,9 @@ function onKey(e: KeyboardEvent) {
 
 onMounted(() => {
   initDrafts();
-  if (!store.jrebel?.found) launchMode.value = "run";
+  if (active.value?.kind === "command" || !store.jrebel?.found) launchMode.value = "run";
+  showModules.value = !active.value && !!catalog.value.length;
+  if (!project.loaded && !project.scanId) void project.refresh();
   window.addEventListener("keydown", onKey);
 });
 
@@ -1079,12 +1243,27 @@ onUnmounted(() => {
   color: var(--text-normal);
   flex: 1;
 }
-.rc-head-badge {
-  padding: 2px 7px;
-  border-radius: var(--radius-s);
-  background: var(--background-modifier-hover);
-  color: var(--text-muted);
-  font-size: var(--font-ui-smaller);
+.rc-dependencies { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin: 0 0 8px 22px; }
+.rc-catalog-tools, .rc-module-title, .rc-task {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rc-catalog-tools { position: sticky; top: 0; background: var(--background-primary); z-index: 1; }
+.rc-catalog-tools input { flex: 1; min-width: 0; }
+.rc-module { padding: 10px 0; border-bottom: 1px solid var(--background-modifier-border); }
+.rc-module-title { flex-wrap: wrap; overflow-wrap: anywhere; margin-bottom: 4px; }
+.rc-module-title span, .rc-module code { font-size: var(--font-ui-smaller); color: var(--text-muted); }
+.rc-module-title .rc-conflict { color: var(--text-warning); }
+.rc-module code { font-family: var(--font-mono); overflow-wrap: anywhere; }
+.rc-module > code { display: block; margin: 0 0 6px 22px; }
+.rc-task { width: 100%; padding: 5px 8px; border-radius: var(--radius-s); text-align: left; }
+.rc-task span { min-width: 72px; flex-shrink: 0; }
+.rc-task svg { flex: none; margin-left: auto; color: var(--text-muted); }
+.rc-task:hover, .rc-modules-btn[aria-pressed="true"] { background: var(--background-modifier-hover); }
+.rc-task, .rc-modules-btn, .rc-catalog-tools button { transition: transform var(--anim-press); }
+@media (hover: hover) {
+  .rc-dependencies button:active, .rc-task:active, .rc-modules-btn:active, .rc-catalog-tools button:active { transform: scale(0.96); }
 }
 .rc-close {
   width: 24px;

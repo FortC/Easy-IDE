@@ -35,9 +35,9 @@
               :value="task.cli_id"
               @change="onCliChange(task, $event)"
             >
-              <option value="builtin-api">内置 AI 接口</option>
+              <option v-for="engine in team.modelEngines" :key="engine.id" :value="engine.id">{{ engine.name }}</option>
               <option v-for="c in team.clis" :key="c.id" :value="c.id">
-                {{ c.found ? "● " : "○ " }}{{ c.name }}{{ c.found ? "" : "（未安装）" }}
+                {{ c.found ? "● " : "○ " }}{{ c.name }}{{ c.acp ? " · ACP" : "" }}{{ c.found ? "" : "（未安装）" }}
               </option>
             </select>
           </div>

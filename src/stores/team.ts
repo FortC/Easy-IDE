@@ -1,4 +1,6 @@
 import { defineStore } from "pinia";
+import { useVaultStore } from "./vault";
+import { useSettingsStore } from "./settings";
 import { api } from "../ipc/tauri";
 import type { AiCliStatus, TeamRunDoc, TeamTaskDoc } from "../types";
 
@@ -42,7 +44,7 @@ const taskWaiters = new Map<string, () => void>();
 const seqCancelTeams = new Set<string>();
 /** 日志帧合并缓冲（避免并行 CLI 刷屏导致 O(N²) 字符串复制与逐行重渲染） */
 const MAX_TASK_OUT_CHARS = 64_000;
-let pendingLogChunks: { team_id: string; task_id: string; line: string; stderr: boolean }[] = [];
+let pendingLogChunks: { team_id: string; task_id: string; line: string; stderr: boolean; delta?: boolean }[] = [];
 let logFlushRaf: number | null = null;
 
 function emitRunningCount(liveRunIds: Record<string, number>) {
@@ -73,9 +75,29 @@ export const useTeamStore = defineStore("team", {
     /** 是否处于编辑/创建草稿视图 */
     editing: false,
     loaded: false,
-    eventsBound: false,
+    eventsReady: null as Promise<void> | null,
+    generation: 0,
   }),
   getters: {
+    modelEngines() {
+      const settings = useSettingsStore().data;
+      const engines = [{ id: "builtin-api", name: "当前 AI 接口" }];
+      if (settings.local_llm_model) {
+        engines.push({ id: "builtin-local", name: "本地 · " + settings.local_llm_model });
+      }
+      for (const profile of settings.ai_profiles ?? []) {
+        if (!profile.api_key || !profile.id) continue;
+        const models = new Set([profile.model, ...(profile.models ?? [])]);
+        for (const model of models) {
+          if (!model) continue;
+          engines.push({
+            id: "profile:" + JSON.stringify([profile.id, model]),
+            name: profile.name + " · " + model,
+          });
+        }
+      }
+      return engines;
+    },
     active(s): TeamRunDoc | null {
       return s.runs.find((r) => r.id === s.activeId) ?? s.runs[0] ?? null;
     },
@@ -115,12 +137,14 @@ export const useTeamStore = defineStore("team", {
   },
   actions: {
     async init(force = false) {
-      this.bindEvents();
-      if (this.loaded && !force) return;
+      const generation = this.generation;
+      await this.bindEvents();
+      if (generation !== this.generation || (this.loaded && !force)) return;
       const [runs, clis] = await Promise.all([
         api.teamRunsList().catch(() => [] as TeamRunDoc[]),
         api.aiCliDetect().catch(() => [] as AiCliStatus[]),
       ]);
+      if (generation !== this.generation) return;
       // 上次异常退出残留的 running 状态在重载后修正为 cancelled
       for (const r of runs) {
         let fixed = false;
@@ -151,12 +175,12 @@ export const useTeamStore = defineStore("team", {
       if (!pendingLogChunks.length) return;
       const chunks = pendingLogChunks;
       pendingLogChunks = [];
-      const grouped = new Map<string, { teamId: string; taskId: string; parts: string[] }>();
+      const grouped = new Map<string, { teamId: string; taskId: string; delta: boolean; parts: string[] }>();
       for (const ev of chunks) {
         const key = `${ev.team_id}:${ev.task_id}`;
         let g = grouped.get(key);
         if (!g) {
-          g = { teamId: ev.team_id, taskId: ev.task_id, parts: [] };
+          g = { teamId: ev.team_id, taskId: ev.task_id, delta: !!ev.delta, parts: [] };
           grouped.set(key, g);
         }
         const text = ev.stderr
@@ -171,8 +195,8 @@ export const useTeamStore = defineStore("team", {
         const team = this.runs.find((r) => r.id === g.teamId);
         const task = team?.tasks.find((t) => t.id === g.taskId);
         if (!task) continue;
-        const added = g.parts.join("\n");
-        let next = task.output ? `${task.output}\n${added}` : added;
+        const added = g.parts.join(g.delta ? "" : "\n");
+        let next = g.delta ? task.output + added : task.output ? `${task.output}\n${added}` : added;
         if (next.length > MAX_TASK_OUT_CHARS) {
           next = "…（前段日志过长已裁剪）\n" + next.slice(-MAX_TASK_OUT_CHARS);
         }
@@ -189,14 +213,15 @@ export const useTeamStore = defineStore("team", {
       }
     },
 
-    bindEvents() {
-      if (this.eventsBound) return;
-      this.eventsBound = true;
-      void api.onTeamTaskLog((ev) => {
+    bindEvents(): Promise<void> {
+      if (this.eventsReady) return this.eventsReady;
+      const logs = api.onTeamTaskLog((ev) => {
+        if (ev.team_id.startsWith("chat:")) return;
         pendingLogChunks.push(ev);
         this._scheduleLogFlush();
       });
-      void api.onTeamTaskDone((ev) => {
+      const completion = api.onTeamTaskDone((ev) => {
+        if (ev.team_id.startsWith("chat:")) return;
         this._flushPendingLogs();
         if (this.liveRunIds[ev.task_id] === ev.run_id) {
           delete this.liveRunIds[ev.task_id];
@@ -226,6 +251,15 @@ export const useTeamStore = defineStore("team", {
           wake();
         }
       });
+      this.eventsReady = Promise.all([logs, completion]).then(() => undefined).catch(async error => {
+        const registered = await Promise.allSettled([logs, completion]);
+        for (const listener of registered) {
+          if (listener.status === "fulfilled") listener.value();
+        }
+        this.eventsReady = null;
+        throw error;
+      });
+      return this.eventsReady;
     },
 
     async refreshClis() {
@@ -237,7 +271,8 @@ export const useTeamStore = defineStore("team", {
     },
 
     cliNameOf(cliId: string): string {
-      if (cliId === "builtin-api") return "内置 AI 接口";
+      const model = this.modelEngines.find(engine => engine.id === cliId);
+      if (model) return model.name;
       return this.clis.find((c) => c.id === cliId)?.name ?? cliId;
     },
 
@@ -408,6 +443,8 @@ export const useTeamStore = defineStore("team", {
     },
 
     setMemberCli(task: TeamTaskDoc, cliId: string) {
+      this.pendingConfirmTeamId = "";
+      task.command_preview = "";
       task.cli_id = cliId;
       task.cli_name = this.cliNameOf(cliId);
       this.schedulePersist();
@@ -458,6 +495,8 @@ export const useTeamStore = defineStore("team", {
           return { id: "builtin-api", name: "内置 AI 接口" };
         }
         if (clean) {
+          const profile = this.modelEngines.find(e => e.id === hint || e.name.toLowerCase() === clean);
+          if (profile) return profile;
           const hit = this.clis.find(
             (c) =>
               c.found &&
@@ -550,6 +589,7 @@ export const useTeamStore = defineStore("team", {
       this.editing = false;
       seqCancelTeams.delete(team.id);
 
+      const generation = this.generation;
       const targets = onlyFailed
         ? team.tasks.filter((t) => t.status === "failed" || t.status === "cancelled" || t.status === "pending")
         : team.tasks;
@@ -572,7 +612,7 @@ export const useTeamStore = defineStore("team", {
         // 串行接力：依次执行，并自动把前序完成产出压缩后注入下一步上下文
         const summaries: string[] = [];
         for (const t of team.tasks) {
-          if (seqCancelTeams.has(team.id)) break;
+          if (generation !== this.generation || seqCancelTeams.has(team.id)) break;
           if (!targets.includes(t)) {
             if (t.status === "done" && t.output.trim()) {
               summaries.push(`- [${t.role}]：${t.output.trim().slice(-1200)}`);
@@ -586,6 +626,7 @@ export const useTeamStore = defineStore("team", {
           }
         }
       }
+      if (generation !== this.generation) return;
       this._flushPendingLogs();
       team.status = computeTeamStatus(team.tasks, team.status);
       this.schedulePersist();
@@ -599,15 +640,23 @@ export const useTeamStore = defineStore("team", {
       task.duration_ms = null;
       team.status = "running";
       try {
+        await this.bindEvents();
+        if (!this.runs.includes(team) || task.status !== "running") return;
         const res = await api.teamRunWorker({
           teamId: team.id,
           taskId: task.id,
           cliId: task.cli_id,
+          expectedCommand: task.command_preview || undefined,
+          expectedRoot: useVaultStore().root,
           prompt: task.prompt,
           role: task.role,
           contextSummary: ctx,
         });
         task.command_preview = res.command;
+        if (!this.runs.includes(team) || task.status !== "running") {
+          void api.teamKillWorker(res.run_id);
+          return;
+        }
         this.liveRunIds[task.id] = res.run_id;
         emitRunningCount(this.liveRunIds);
       } catch (e) {
@@ -746,6 +795,7 @@ export const useTeamStore = defineStore("team", {
     },
 
     reset() {
+      this.generation++;
       if (persistTimer) {
         clearTimeout(persistTimer);
         persistTimer = null;
@@ -766,6 +816,7 @@ export const useTeamStore = defineStore("team", {
       this.pendingConfirmTeamId = "";
       this.editing = false;
       this.loaded = false;
+      for (const wake of taskWaiters.values()) wake();
       taskWaiters.clear();
       seqCancelTeams.clear();
     },

@@ -148,6 +148,8 @@ export const api = {
     prompt: string;
     role: string;
     contextSummary?: string | null;
+    expectedCommand?: string;
+    expectedRoot?: string;
   }) =>
     invoke<{ run_id: number; command: string }>("team_run_worker", {
       teamId: args.teamId,
@@ -156,6 +158,8 @@ export const api = {
       prompt: args.prompt,
       role: args.role,
       contextSummary: args.contextSummary ?? null,
+      expectedCommand: args.expectedCommand,
+      expectedRoot: args.expectedRoot,
     }),
   teamKillWorker: (runId: number) => invoke<void>("team_kill_worker", { runId }),
   onTeamTaskLog: (cb: (e: TeamTaskLogEvent) => void): Promise<UnlistenFn> =>

@@ -31,6 +31,8 @@ export const useRunConfigStore = defineStore("runConfigs", {
     jrebel: null as JRebelInfo | null,
     modules: [] as WorkspaceMavenModule[],
     modulesScanning: false,
+    moduleRequest: 0,
+    configRequest: 0,
   }),
   getters: {
     selected(s): RunConfig | null {
@@ -42,8 +44,10 @@ export const useRunConfigStore = defineStore("runConfigs", {
   },
   actions: {
     async load() {
+      const request = ++this.configRequest;
       try {
         const res = await api.runConfigsList();
+        if (request !== this.configRequest) return;
         this.configs = (res.configs ?? []).map(normalizeConfig);
         this.selectedId =
           res.selected_id && this.configs.some((c) => c.id === res.selected_id)
@@ -51,6 +55,7 @@ export const useRunConfigStore = defineStore("runConfigs", {
             : this.configs[0]?.id ?? "";
         this.loaded = true;
       } catch {
+        if (request !== this.configRequest) return;
         this.configs = [];
         this.selectedId = "";
       }
@@ -66,13 +71,15 @@ export const useRunConfigStore = defineStore("runConfigs", {
       }
     },
     async scanModules() {
+      const request = ++this.moduleRequest;
       this.modulesScanning = true;
       try {
-        this.modules = await api.runConfigsScanModules();
+        const modules = await api.runConfigsScanModules();
+        if (request === this.moduleRequest) this.modules = modules;
       } catch {
-        this.modules = [];
+        if (request === this.moduleRequest) this.modules = [];
       } finally {
-        this.modulesScanning = false;
+        if (request === this.moduleRequest) this.modulesScanning = false;
       }
     },
     async loadEnvChoices(force = false) {
@@ -204,6 +211,9 @@ export const useRunConfigStore = defineStore("runConfigs", {
       }
     },
     reset() {
+      this.moduleRequest++;
+      this.configRequest++;
+      this.modulesScanning = false;
       this.configs = [];
       this.selectedId = "";
       this.lastMode = {};

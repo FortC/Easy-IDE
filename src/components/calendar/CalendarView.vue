@@ -1,87 +1,90 @@
 <template>
   <div class="calendar-view">
-    <!-- 头部：年月导航 -->
-    <div class="cal-header">
-      <button class="cal-nav-btn" :title="t('cal.prevYear')" @click="shiftMonth(-12)">
-        <Icon name="chevrons-left" :size="14" />
-      </button>
-      <button class="cal-nav-btn" :title="t('cal.prevMonth')" @click="shiftMonth(-1)">
-        <Icon name="chevron-left" :size="14" />
-      </button>
-      <div class="cal-title">
-        <span class="cal-y">{{ viewYear }}</span>
-        <span class="cal-ym"> / </span>
-        <span class="cal-m">{{ viewMonth }}</span>
+    <header class="cal-header">
+      <div class="cal-title">{{ monthTitle }}</div>
+      <div class="cal-nav">
+        <button v-for="nav in monthNav" :key="nav.delta" class="cal-nav-btn"
+          :title="t(nav.label)" @click="shiftMonth(nav.delta)">
+          <Icon :name="nav.icon" :size="14" />
+        </button>
+        <button class="emd-btn" @click="goToday">{{ t("cal.today") }}</button>
       </div>
-      <button class="cal-nav-btn" :title="t('cal.nextMonth')" @click="shiftMonth(1)">
-        <Icon name="chevron-right" :size="14" />
+      <div class="cal-modes" role="group" :aria-label="t('cal.display')">
+        <button v-for="mode in modes" :key="mode" :aria-pressed="viewMode === mode"
+          @click="viewMode = mode">{{ t('cal.' + mode) }}</button>
+      </div>
+      <button class="cal-nav-btn" :title="t('c.close')" @click="closeCalendar">
+        <Icon name="x" :size="15" />
       </button>
-      <button class="cal-nav-btn" :title="t('cal.nextYear')" @click="shiftMonth(12)">
-        <Icon name="chevrons-right" :size="14" />
-      </button>
-      <button class="emd-btn cal-today" @click="goToday">{{ t("cal.today") }}</button>
-      <span class="cal-spacer" />
-      <button class="emd-btn" @click="closeCalendar">
-        <Icon name="x" :size="12" /> {{ t("c.close") }}
-      </button>
-    </div>
+    </header>
 
     <div class="cal-body">
-      <!-- 月历格子 -->
-      <div class="cal-grid-area">
-        <div class="cal-weekdays">
-          <span v-for="d in weekdays" :key="d" class="cal-wd">{{ d }}</span>
+      <section class="cal-grid-area" :aria-label="monthTitle">
+        <div v-if="!loading && !loadError" class="cal-month-summary">{{ tf("cal.monthSummary", { days: activeDays.length, files: monthCount }) }}</div>
+        <Transition name="emd-pane" mode="out-in">
+        <div v-if="viewMode === 'month'" class="cal-month">
+          <div class="cal-weekdays">
+            <span v-for="d in weekdays" :key="d">{{ d }}</span>
+          </div>
+          <div class="cal-grid" @keydown="onGridKey">
+            <button v-for="cell in cells" :key="cell.date" class="cal-cell"
+              :data-date="cell.date" :tabindex="cell.date === selectedDate ? 0 : -1"
+              :aria-label="cell.date + ' · ' + tf('cal.fileCount', { n: cell.total })"
+              :aria-current="cell.isToday ? 'date' : undefined" :aria-pressed="cell.date === selectedDate"
+              :class="{ 'is-other-month': !cell.current, 'is-today': cell.isToday }"
+              @click="selectDate(cell.date)">
+              <span class="cal-day-num">{{ cell.day }}</span>
+              <span v-if="cell.total" class="cal-cell-detail">
+                <span class="cal-first-file">{{ cell.firstName }}</span>
+                <span class="cal-activity">
+                  <i aria-hidden="true"><b :style="{ transform: 'scaleX(' + Math.min(1, cell.total / peakCount) + ')' }" /></i>
+                  {{ cell.total }}
+                </span>
+              </span>
+            </button>
+          </div>
         </div>
-        <div class="cal-grid">
-          <button
-            v-for="(cell, i) in cells"
-            :key="i"
-            class="cal-cell"
-            :class="{
-              'is-other-month': !cell.current,
-              'is-today': cell.isToday,
-              'is-selected': cell.date === selectedDate,
-            }"
-            @click="selectDate(cell.date)"
-          >
-            <span class="cal-day-num">{{ cell.day }}</span>
-            <div v-if="cell.total > 0" class="cal-stats">
-              <span v-if="cell.notes > 0" class="cal-stat">{{ tf("cal.statNote", { n: cell.notes }) }}</span>
-              <span v-if="cell.jots > 0" class="cal-stat">{{ tf("cal.statJot", { n: cell.jots }) }}</span>
-              <span v-if="cell.canvases > 0" class="cal-stat">{{ tf("cal.statCanvas", { n: cell.canvases }) }}</span>
-              <span v-if="cell.graphs > 0" class="cal-stat">{{ tf("cal.statGraph", { n: cell.graphs }) }}</span>
-              <span v-if="cell.images > 0" class="cal-stat">{{ tf("cal.statImage", { n: cell.images }) }}</span>
-            </div>
+        <div v-else class="cal-agenda">
+          <button v-for="cell in activeDays" :key="cell.date" :aria-pressed="selectedDate === cell.date"
+            class="cal-agenda-row" @click="selectDate(cell.date)">
+            <strong>{{ cell.day }}</strong>
+            <span class="cal-agenda-week">{{ weekdays[cell.weekday] }}</span>
+            <span class="cal-agenda-name">{{ cell.firstName }}</span>
+            <span>{{ tf("cal.fileCount", { n: cell.total }) }}</span>
+          </button>
+          <p v-if="!activeDays.length && !loading && !loadError" class="cal-empty">{{ t("cal.noActivity") }}</p>
+        </div>
+        </Transition>
+      </section>
+
+      <aside class="cal-side">
+        <div class="cal-side-head">
+          <strong>{{ selectedDate }}</strong>
+          <span>{{ tf("cal.fileCount", { n: dayFiles.length }) }}</span>
+          <button class="cal-nav-btn" :title="t('tp2.refresh')" :disabled="loading" @click="refreshFiles">
+            <Icon name="refresh-cw" :size="13" />
           </button>
         </div>
-      </div>
-
-      <!-- 右侧：分组文件列表 -->
-      <div class="cal-side">
-        <div class="emd-panel-header">
-          <span>{{ selectedDate || t("cal.pickDate") }}</span>
+        <button class="cal-daily-btn emd-btn" @click="openDayNote" :disabled="openingDay">
+          <Icon name="file-text" :size="13" />{{ t("cal.openDaily") }}
+        </button>
+        <div v-if="loadError" class="cal-empty" role="alert">{{ t("cal.loadError") }}
+          <button class="emd-btn" :title="loadError" @click="refreshFiles">{{ t("cal.retry") }}</button>
         </div>
-
-        <!-- 分类文件列表 -->
-        <div class="cal-file-list">
-          <template v-for="group in groupedFiles" :key="group.type">
-            <div v-if="group.files.length > 0" class="cal-group">
-              <div class="cal-group-header">{{ group.label }} ({{ group.files.length }})</div>
-              <div
-                v-for="f in group.files"
-                :key="f.path"
-                class="emd-tree-item cal-file-item"
-                @click="openFile(f)"
-              >
-                <Icon :name="group.icon" :size="13" class="cal-file-icon" />
-                <span class="cal-file-name">{{ f.path.split("/").pop() }}</span>
-              </div>
-            </div>
-          </template>
-          <div v-if="!selectedDate" class="cal-side-empty">{{ t("cal.pickDateHint") }}</div>
-          <div v-else-if="dayFiles.length === 0" class="cal-side-empty">{{ t("cal.noFiles") }}</div>
+        <p v-else-if="loading" role="status" class="cal-empty">{{ t("cal.loading") }}</p>
+        <div v-else class="cal-file-list">
+          <div v-for="group in groupedFiles" :key="group.type" class="cal-group">
+            <div class="cal-group-header">{{ group.label }} · {{ group.files.length }}</div>
+            <button v-for="f in group.files.slice(0, fileLimit)" :key="f.path" class="cal-file-item"
+              :title="f.path" @click="openFile(f)">
+              <Icon :name="group.icon" :size="14" /><span class="cal-file-name">{{ f.path.split("/").pop() }}</span>
+            </button>
+          </div>
+          <button v-if="groupedFiles.some(group => group.files.length > fileLimit)" class="emd-btn"
+            @click="fileLimit += 50">{{ t("cal.showMore") }}</button>
+          <p v-if="!dayFiles.length" class="cal-empty">{{ t("cal.noFiles") }}</p>
         </div>
-      </div>
+      </aside>
     </div>
 
     <!-- 底部：AI 日志生成器（通栏，重点功能） -->
@@ -100,7 +103,7 @@
           {{ tf("cal.logTplWith", { name: logTplName || t("cal.logTplDefault") }) }}
           <Icon name="chevron-down" :size="11" />
         </button>
-        <button class="cal-ai-fold" :title="aiBarOpen ? t('cal.fold') : t('cal.unfold')" @click="aiBarOpen = !aiBarOpen">
+        <button class="cal-ai-fold" :aria-expanded="aiBarOpen" :title="aiBarOpen ? t('cal.fold') : t('cal.unfold')" @click="aiBarOpen = !aiBarOpen">
           <Icon :name="aiBarOpen ? 'chevron-down' : 'chevron-right'" :size="14" />
         </button>
       </div>
@@ -241,7 +244,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import Icon from "../common/Icon.vue";
 import DropdownMenu, { type DropItem } from "../common/DropdownMenu.vue";
 import { api } from "../../ipc/tauri";
@@ -256,7 +259,7 @@ import {
   LOG_TEMPLATE_STARTER,
   type LogTemplateFile,
 } from "../../lib/logTemplate";
-import { t, tf } from "../../i18n";
+import { locale, t, tf } from "../../i18n";
 
 const ui = useUiStore();
 const editor = useEditorStore();
@@ -266,15 +269,32 @@ const vault = useVaultStore();
 const now = new Date();
 const viewYear = ref(now.getFullYear());
 const viewMonth = ref(now.getMonth() + 1);
-const selectedDate = ref("");
-const allFiles = ref<{ path: string; mtime: number; kind: string }[]>([]);
+const selectedDate = ref(mtimeToDateStr(now.getTime() / 1000));
+const modes = ["month", "agenda"] as const;
+const viewMode = ref<typeof modes[number]>("month");
+const monthNav = [
+  { delta: -12, label: "cal.prevYear", icon: "chevrons-left" },
+  { delta: -1, label: "cal.prevMonth", icon: "chevron-left" },
+  { delta: 1, label: "cal.nextMonth", icon: "chevron-right" },
+  { delta: 12, label: "cal.nextYear", icon: "chevrons-right" },
+];
+const monthTitle = computed(() => new Intl.DateTimeFormat(locale.value, { year: "numeric", month: "long" })
+  .format(new Date(viewYear.value, viewMonth.value - 1, 1)));
+const fileLimit = ref(50);
+const openingDay = ref(false);
+const loading = ref(false);
+const loadError = ref("");
+let scanId = 0;
+let logId = 0;
+const allFiles = shallowRef<{ path: string; mtime: number; kind: string }[]>([]);
 
 // AI 日志
 const aiInput = ref("");
 const aiRunning = ref(false);
 const aiMessages = ref<{ role: "user" | "assistant"; text: string }[]>([]);
 const generatedLog = ref("");
-const aiBarOpen = ref(true);
+const aiBarOpen = ref(false);
+const drafts = new Map<string, { input: string; log: string; messages: typeof aiMessages.value }>();
 
 // 日志模板（文件化规则，参考笔记模板）
 const logTemplates = ref<LogTemplateFile[]>([]);
@@ -295,7 +315,9 @@ const tplSelItems = computed<DropItem[]>(() => [
 ]);
 
 async function refreshLogTemplates() {
-  logTemplates.value = await listLogTemplates();
+  const root = vault.root;
+  const templates = await listLogTemplates();
+  if (root === vault.root) logTemplates.value = templates;
 }
 
 async function onTplSel(key: string) {
@@ -428,57 +450,35 @@ function isJot(path: string): boolean {
   );
 }
 
-interface DayBreakdown {
-  notes: number;
-  jots: number;
-  canvases: number;
-  graphs: number;
-  images: number;
-  total: number;
-}
-
-const dateBreakdownMap = computed(() => {
-  const map: Record<string, DayBreakdown> = {};
-  for (const f of allFiles.value) {
-    const d = mtimeToDateStr(f.mtime);
-    if (!d) continue;
-    if (!map[d]) map[d] = { notes: 0, jots: 0, canvases: 0, graphs: 0, images: 0, total: 0 };
-    const b = map[d];
-    b.total++;
-    if (f.kind === "canvas") b.canvases++;
-    else if (f.kind === "graph") b.graphs++;
-    else if (f.kind === "image") b.images++;
-    else if (isJot(f.path)) b.jots++;
-    else b.notes++;
+// IPC 返回的快照按本地日期建立索引。翻月和选日均不再扫描全库。
+const byDate = computed(() => {
+  const days = new Map<string, typeof allFiles.value>();
+  for (const file of allFiles.value) {
+    const date = mtimeToDateStr(file.mtime);
+    const bucket = days.get(date);
+    if (bucket) bucket.push(file);
+    else days.set(date, [file]);
   }
-  return map;
+  return days;
 });
 
-// ---- 月历 42 格 ----
 const cells = computed(() => {
-  const y = viewYear.value;
-  const m = viewMonth.value;
-  const first = new Date(y, m - 1, 1);
-  const startOffset = (first.getDay() + 6) % 7;
-  const start = new Date(y, m - 1, 1 - startOffset);
-  const todayStr = mtimeToDateStr(Math.floor(Date.now() / 1000));
-
-  const out: (DayBreakdown & { day: number; date: string; current: boolean; isToday: boolean })[] = [];
-  for (let i = 0; i < 42; i++) {
-    const d = new Date(start);
-    d.setDate(start.getDate() + i);
-    const dateStr = mtimeToDateStr(Math.floor(d.getTime() / 1000));
-    const b = dateBreakdownMap.value[dateStr] || { notes: 0, jots: 0, canvases: 0, graphs: 0, images: 0, total: 0 };
-    out.push({ day: d.getDate(), date: dateStr, current: d.getMonth() + 1 === m, isToday: dateStr === todayStr, ...b });
-  }
-  return out;
+  const year = viewYear.value;
+  const month = viewMonth.value - 1;
+  const offset = (new Date(year, month, 1).getDay() + 6) % 7;
+  const today = mtimeToDateStr(Date.now() / 1000);
+  return Array.from({ length: 42 }, (_, i) => {
+    const day = new Date(year, month, 1 - offset + i);
+    const date = mtimeToDateStr(day.getTime() / 1000);
+    const files = byDate.value.get(date);
+    return { date, day: day.getDate(), weekday: i % 7, current: day.getMonth() === month,
+      isToday: date === today, total: files?.length ?? 0, firstName: files?.[0]?.path.split("/").pop() };
+  });
 });
-
-// ---- 选中日期的文件 ----
-const dayFiles = computed(() => {
-  if (!selectedDate.value) return [];
-  return allFiles.value.filter((f) => mtimeToDateStr(f.mtime) === selectedDate.value);
-});
+const activeDays = computed(() => cells.value.filter(cell => cell.current && cell.total).reverse());
+const peakCount = computed(() => Math.max(1, ...activeDays.value.map(day => day.total)));
+const monthCount = computed(() => activeDays.value.reduce((total, day) => total + day.total, 0));
+const dayFiles = computed(() => byDate.value.get(selectedDate.value) ?? []);
 
 // ---- 分组展示 ----
 const groupedFiles = computed(() => {
@@ -519,7 +519,9 @@ const groupedFiles = computed(() => {
 
 // ---- AI 日志生成 ----
 async function generateLog() {
-  if (!selectedDate.value || dayFiles.value.length === 0) return;
+  if (aiRunning.value || dayFiles.value.length === 0) return;
+  const request = ++logId;
+  const date = selectedDate.value;
   aiRunning.value = true;
   aiMessages.value = [];
   generatedLog.value = "";
@@ -529,6 +531,7 @@ async function generateLog() {
     const contents: string[] = [];
     for (const f of mdFiles.slice(0, 15)) {
       try {
+        if (request !== logId) return;
         const text = await api.readTextFile(f.path);
         contents.push(`### ${f.path}\n${text.slice(0, 800)}`);
       } catch { /* 跳过 */ }
@@ -537,7 +540,8 @@ async function generateLog() {
 
     // 规则 = 选中的文件模板全文（可为很长的公司规范/技能文档）或内置默认
     const rules = await currentRules();
-    let prompt = rules.replace(/\{\{date\}\}/gi, selectedDate.value);
+    if (request !== logId) return;
+    let prompt = rules.replace(/\{\{date\}\}/gi, date);
     if (/\{\{items\}\}/i.test(prompt)) {
       prompt = prompt.replace(/\{\{items\}\}/gi, ctx);
     } else {
@@ -547,79 +551,144 @@ async function generateLog() {
     const sys = `你是日志生成助手。《生成规则》来自用户配置，可能是一份很长的公司规范或技能文档，必须逐条严格遵守，与用户素材冲突时以规则为准。规则中若已包含输出格式，按格式输出；输出纯 Markdown 正文，不要任何解释或代码块围栏。用户可以通过后续对话继续调整结果。`;
 
     const result = await api.aiChat(`《生成规则》\n${prompt}`, sys);
+    if (request !== logId) return;
     generatedLog.value = result;
     aiMessages.value.push({ role: "assistant", text: t("cal.generated") });
   } catch (e) {
+    if (request !== logId) return;
     aiMessages.value.push({ role: "assistant", text: `${t("ai.noKey")}: ${e}` });
   } finally {
-    aiRunning.value = false;
+    if (request === logId) aiRunning.value = false;
   }
 }
 
 async function sendAiMessage() {
   const msg = aiInput.value.trim();
   if (!msg || aiRunning.value) return;
+  const request = ++logId;
   aiInput.value = "";
   aiRunning.value = true;
   aiMessages.value.push({ role: "user", text: msg });
   try {
     const rules = await currentRules();
+    if (request !== logId) return;
     const sys = `你是日志调整助手，必须继续遵守《生成规则》。
 《生成规则》：
 ${rules}
 ${generatedLog.value ? `\n当前生成的日志：\n${generatedLog.value}\n` : ""}
 根据用户的要求修改日志内容，直接输出修改后的完整日志，不要解释。`;
     const result = await api.aiChat(msg, sys);
-    if (generatedLog.value) {
-      generatedLog.value = result; // 已有日志则更新日志
-    } else {
-      generatedLog.value = result; // 尚未生成则把调整结果作为初稿
-    }
+    if (request !== logId) return;
+    generatedLog.value = result;
     aiMessages.value.push({ role: "assistant", text: t("cal.updated") });
   } catch (e) {
+    if (request !== logId) return;
     aiMessages.value.push({ role: "assistant", text: String(e) });
   } finally {
-    aiRunning.value = false;
+    if (request === logId) aiRunning.value = false;
   }
 }
 
 async function saveLog() {
   if (!generatedLog.value || !selectedDate.value) return;
   const name = tf("cal.logFileName", { d: selectedDate.value });
+  const path = `${name}.md`;
+  const content = generatedLog.value;
+  const request = logId;
   try {
-    await editor.openNote(`${name}.md`);
-    editor.setContent(generatedLog.value);
-    await editor.save();
-  } catch {
-    // 不存在则创建
-    const { useVaultStore } = await import("../../stores/vault");
-    const vault = useVaultStore();
-    await vault.newNote(null, name, generatedLog.value);
+    const exists = await api.pathExists(path);
+    if (request !== logId) return;
+    if (exists) {
+      await editor.openNote(path);
+      if (request !== logId || editor.activePath !== path) return;
+      editor.setContent(content);
+      await editor.save(path);
+    } else {
+      await vault.newNote(null, name, content);
+    }
+    if (request === logId) void refreshFiles();
+  } catch (e) {
+    ui.notify(String(e), "error");
   }
 }
 
 // ---- 导航 ----
 function shiftMonth(delta: number) {
-  const d = new Date(viewYear.value, viewMonth.value - 1 + delta, 1);
-  viewYear.value = d.getFullYear();
-  viewMonth.value = d.getMonth() + 1;
+  const target = new Date(viewYear.value, viewMonth.value - 1 + delta, 1);
+  const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+  target.setDate(Math.min(Number(selectedDate.value.slice(-2)), lastDay));
+  selectDate(mtimeToDateStr(target.getTime() / 1000));
 }
 function goToday() {
-  const n = new Date();
-  viewYear.value = n.getFullYear();
-  viewMonth.value = n.getMonth() + 1;
-  selectDate(mtimeToDateStr(Math.floor(n.getTime() / 1000)));
+  selectDate(mtimeToDateStr(Date.now() / 1000));
 }
-function selectDate(date: string) {
-  selectedDate.value = date;
+function clearLog() {
+  logId++;
+  aiRunning.value = false;
   generatedLog.value = "";
+  aiInput.value = "";
   aiMessages.value = [];
 }
-async function refreshFiles() {
+function selectDate(date: string) {
+  if (date === selectedDate.value) return;
+  if (generatedLog.value || aiInput.value || aiMessages.value.length) {
+    drafts.set(selectedDate.value, { input: aiInput.value, log: generatedLog.value, messages: aiMessages.value });
+  } else {
+    drafts.delete(selectedDate.value);
+  }
+  const [year, month] = date.split("-").map(Number);
+  viewYear.value = year;
+  viewMonth.value = month;
+  selectedDate.value = date;
+  fileLimit.value = 50;
+  clearLog();
+  const draft = drafts.get(date);
+  if (draft) {
+    aiInput.value = draft.input;
+    generatedLog.value = draft.log;
+    aiMessages.value = draft.messages;
+  }
+}
+async function openDayNote() {
+  if (openingDay.value) return;
+  openingDay.value = true;
+  const request = logId;
+  const [year, month, day] = selectedDate.value.split("-").map(Number);
+  const date = new Date();
+  date.setFullYear(year, month - 1, day);
   try {
-    allFiles.value = await api.listAllFilesWithMtime();
-  } catch {
-    allFiles.value = [];
+    const { openDailyNote } = await import("../../lib/actions");
+    if (request !== logId) return;
+    await openDailyNote(date);
+    if (request === logId) ui.view = "editor";
+  } catch (e) {
+    ui.notify(String(e), "error");
+  } finally {
+    openingDay.value = false;
+  }
+}
+async function onGridKey(event: KeyboardEvent) {
+  const offsets: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 };
+  const offset = offsets[event.key];
+  if (!offset) return;
+  event.preventDefault();
+  const grid = event.currentTarget as HTMLElement;
+  const [y, m, d] = selectedDate.value.split("-").map(Number);
+  selectDate(mtimeToDateStr(new Date(y, m - 1, d + offset).getTime() / 1000));
+  await nextTick();
+  grid.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus();
+}
+async function refreshFiles() {
+  const request = ++scanId;
+  loading.value = true;
+  loadError.value = "";
+  try {
+    const files = await api.listAllFilesWithMtime();
+    if (request === scanId) allFiles.value = files;
+  } catch (e) {
+    if (request === scanId) loadError.value = String(e);
+  } finally {
+    if (request === scanId) loading.value = false;
   }
 }
 async function openFile(f: { path: string; kind: string }) {
@@ -632,193 +701,207 @@ async function openFile(f: { path: string; kind: string }) {
   } else if (f.kind === "image") {
     ui.imagePreview = f.path;
   } else {
-    await editor.openNote(f.path);
-    ui.view = "editor";
+    const request = logId;
+    try {
+      await editor.openNote(f.path);
+      if (request === logId) ui.view = "editor";
+    } catch (e) {
+      ui.notify(String(e), "error");
+    }
   }
 }
 function closeCalendar() {
   ui.view = "editor";
 }
 
-onMounted(() => {
-  refreshFiles();
-  const n = new Date();
-  selectedDate.value = mtimeToDateStr(Math.floor(n.getTime() / 1000));
+watch(() => vault.root, () => {
+  allFiles.value = [];
+  drafts.clear();
+  fileLimit.value = 50;
+  clearLog();
+  tplSelOpen.value = false;
+  tplModalOpen.value = false;
+  tplEditing.value = null;
+  logTemplates.value = [];
   logTplName.value = settings.data.log_template_name || "";
-  refreshLogTemplates();
-});
+  void refreshLogTemplates();
+  void refreshFiles();
+}, { immediate: true, flush: "sync" });
+onBeforeUnmount(() => { scanId++; logId++; });
+
 </script>
 
 <style scoped>
 .calendar-view {
+  container-type: inline-size;
   height: 100%;
+  min-height: 0;
   display: flex;
   flex-direction: column;
+  color: var(--text-normal);
   background: var(--background-primary);
   overflow: hidden;
 }
-
-/* 头部 */
-.cal-header {
+.cal-header, .cal-nav, .cal-modes, .cal-side-head, .cal-file-item, .cal-activity {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 8px 14px;
-  border-bottom: 1px solid var(--background-modifier-border);
-  background: var(--background-secondary);
-  flex-shrink: 0;
 }
+.cal-header {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+.cal-title { font-size: 18px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.cal-nav { gap: 2px; }
 .cal-nav-btn {
+  display: grid;
+  place-items: center;
   width: 26px;
   height: 26px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   border-radius: var(--radius-s);
   color: var(--text-muted);
 }
-.cal-nav-btn:hover {
-  background: var(--background-modifier-hover);
-  color: var(--text-normal);
-}
-.cal-title {
-  display: flex;
-  align-items: baseline;
+.cal-modes {
   gap: 2px;
-  margin: 0 4px;
-  user-select: none;
+  margin-left: auto;
+  padding: 2px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
 }
-.cal-y { font-size: 18px; font-weight: 700; color: var(--text-normal); }
-.cal-ym { color: var(--text-faint); }
-.cal-m { font-size: 16px; font-weight: 600; color: var(--text-normal); }
-.cal-today { margin-left: 8px; }
-.cal-spacer { flex: 1; }
-
-/* 主体 */
+.cal-modes button {
+  padding: 3px 8px;
+  border-radius: var(--radius-s);
+  color: var(--text-muted);
+}
+.cal-modes button[aria-pressed="true"] {
+  color: var(--text-normal);
+  background: var(--background-primary);
+  box-shadow: var(--shadow-l1);
+}
 .cal-body {
-  flex: 1;
-  display: flex;
-  min-height: 0;
-  overflow: hidden;
-}
-
-/* 月历格子 */
-.cal-grid-area {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  padding: 10px 14px;
-  overflow-y: auto;
-}
-.cal-weekdays {
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
-  gap: 3px;
-  margin-bottom: 4px;
-  flex-shrink: 0;
+  grid-template-columns: minmax(0, 1fr) clamp(170px, 30%, 280px);
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
 }
-.cal-wd {
-  text-align: center;
+.cal-grid-area { display: flex; flex-direction: column; padding: 14px 16px; min-width: 0; overflow: auto; }
+.cal-month { display: flex; flex: 1; flex-direction: column; }
+.cal-grid { flex: 1; grid-auto-rows: minmax(42px, 1fr); }
+.cal-month-summary, .cal-side-head span, .cal-group-header, .cal-empty, .cal-agenda-week {
+  color: var(--text-muted);
   font-size: var(--font-ui-smaller);
-  color: var(--text-faint);
-  padding: 4px 0;
 }
+.cal-month-summary { margin-bottom: 12px; }
+.cal-weekdays, .cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.cal-weekdays { text-align: center; color: var(--text-muted); font-size: var(--font-ui-smaller); }
+.cal-weekdays span { padding-bottom: 6px; }
 .cal-grid {
-  display: grid;
-  grid-template-columns: repeat(7, 1fr);
-  grid-template-rows: repeat(6, 1fr);
-  gap: 3px;
-  flex: 1;
-  min-height: 0;
+  border-top: 1px solid var(--background-modifier-border);
+  border-left: 1px solid var(--background-modifier-border);
 }
 .cal-cell {
+  position: relative;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: flex-start;
-  padding: 8px 6px;
-  border-radius: var(--radius-m);
-  border: 1px solid transparent;
-  cursor: pointer;
-  transition: background var(--anim-fast), border-color var(--anim-fast);
-  min-height: 86px;
-  text-align: center;
-}
-.cal-cell:hover { background: var(--background-modifier-hover); }
-.cal-cell.is-other-month { opacity: 0.35; }
-.cal-cell.is-today { border-color: var(--interactive-accent); }
-.cal-cell.is-today .cal-day-num { color: var(--interactive-accent); font-weight: 700; }
-.cal-cell.is-selected { background: var(--interactive-accent-hover-alt); border-color: var(--interactive-accent); }
-.cal-day-num {
-  font-size: 20px;
-  font-weight: 700;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 4px;
+  min-height: clamp(42px, 7vh, 70px);
+  padding: 7px;
+  border-right: 1px solid var(--background-modifier-border);
+  border-bottom: 1px solid var(--background-modifier-border);
   color: var(--text-normal);
-  line-height: 1.3;
-  margin-bottom: 4px;
+  font-variant-numeric: tabular-nums;
 }
-.cal-stats {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  align-items: center;
+.cal-cell.is-other-month { color: var(--text-faint); }
+.cal-cell.is-today .cal-day-num { text-decoration: underline; text-underline-offset: 3px; font-weight: 700; }
+.cal-day-num { line-height: 1.2; font-size: 15px; }
+.cal-activity { gap: 4px; max-width: 100%; font-size: var(--font-ui-smaller); overflow: hidden; color: var(--text-muted); }
+.cal-cell-detail { display: grid; gap: 3px; min-width: 0; max-width: 100%; }
+.cal-first-file { display: none; }
+.cal-activity i {
+  display: block;
+  width: 16px;
+  height: 3px;
+  flex: none;
+  border-radius: var(--radius-s);
+  background: var(--background-modifier-border);
+  overflow: hidden;
 }
-.cal-stat {
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--text-normal);
-  white-space: nowrap;
-  font-weight: 500;
+.cal-activity b { display: block; height: 100%; background: var(--interactive-accent); transform-origin: left; }
+@container (min-width: 760px) {
+  .cal-first-file {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-muted);
+    font-size: var(--font-ui-smaller);
+  }
 }
 
-/* 右侧面板 */
+.cal-agenda-row {
+  display: grid;
+  grid-template-columns: 2ch auto minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  text-align: left;
+  padding: 9px 6px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+.cal-agenda-row strong { font-size: 18px; font-variant-numeric: tabular-nums; }
+.cal-agenda-row > span:last-child { color: var(--text-muted); font-size: var(--font-ui-smaller); }
+.cal-agenda-name, .cal-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cal-file-item:hover, .cal-agenda-row:hover, .cal-cell:hover, .cal-nav-btn:hover {
+  background: var(--background-modifier-hover);
+}
+.cal-cell[aria-pressed="true"], .cal-agenda-row[aria-pressed="true"] {
+  background: var(--interactive-accent-hover-alt);
+  box-shadow: inset 2px 0 var(--interactive-accent);
+}
 .cal-side {
-  width: 300px;
-  flex-shrink: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   border-left: 1px solid var(--background-modifier-border);
   background: var(--background-secondary);
-  overflow: hidden;
 }
-.cal-file-list {
-  flex: 1;
-  overflow-y: auto;
-  padding: 4px 6px;
-  min-height: 0;
+.cal-side-head { flex-wrap: wrap; gap: 6px; justify-content: space-between; padding: 12px; }
+.cal-side-head span { margin-left: auto; }
+.cal-daily-btn { align-self: flex-start; margin: 0 12px 8px; }
+.cal-file-list { padding: 0 8px 8px; overflow: auto; }
+.cal-group-header { padding: 6px 4px; }
+.cal-file-item { width: 100%; gap: 8px; padding: 5px; text-align: left; border-radius: var(--radius-s); }
+.cal-file-item svg { color: var(--text-muted); flex: none; }
+.cal-empty { padding: 8px 12px; }
+.calendar-view button { transition: transform var(--anim-press); }
+.calendar-view button:focus-visible { outline-offset: -2px; z-index: 1; }
+@media (hover: hover) {
+  .calendar-view button:active { transform: scale(0.96); }
 }
-.cal-group { margin-bottom: 6px; }
-.cal-group-header {
-  font-size: var(--font-ui-smaller);
-  color: var(--text-faint);
-  padding: 4px 6px 2px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+@container (max-width: 570px) {
+  .cal-header { gap: 6px; padding: 8px; }
+  .cal-grid-area { padding: 8px; overflow: visible; }
+  .cal-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(100px, 1fr); }
+  .cal-side { border-left: 0; border-top: 1px solid var(--background-modifier-border); }
+  .cal-month-summary { margin-bottom: 6px; }
+  .cal-grid { grid-auto-rows: minmax(34px, auto); }
+  .cal-activity i { width: 7px; }
+  .cal-ai-head-sub { display: none; }
+  .cal-ai-input { min-width: 0; }
+  .cal-ai-body { flex-direction: column; overflow: auto; }
+  .cal-ai-body .cal-ai-right, .cal-ai-body .cal-ai-left { min-height: 96px; }
+  .cal-cell { min-height: 34px; padding: 4px; gap: 2px; }
+  .cal-ai-head { flex-wrap: wrap; }
 }
-.cal-file-item {
-  padding: 4px 8px;
-  height: auto;
-  gap: 6px;
-}
-.cal-file-icon { color: var(--text-faint); flex-shrink: 0; }
-.cal-file-name {
-  font-size: var(--font-ui-size);
-  color: var(--text-normal);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.cal-side-empty {
-  color: var(--text-faint);
-  text-align: center;
-  padding: 24px 12px;
-  font-size: var(--font-ui-smaller);
-}
-
 /* AI 日志生成器：底部通栏重点区 */
 .cal-ai-bar {
   flex-shrink: 0;
-  height: 320px;
+  height: min(40%, 320px);
   display: flex;
   flex-direction: column;
   border-top: 1px solid var(--background-modifier-border);

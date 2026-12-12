@@ -963,6 +963,10 @@ async function onDrop(e: DragEvent) {
 
 function send() {
   if (!canSend.value || agent.streaming) return;
+  if (agent.localEngine && attachedImages.value.length) {
+    ui.notify("本地 CLI 和 ACP 对话仅支持文本，请移除图片或切换到多模态模型。", "info");
+    return;
+  }
   const text = draft.value.trim();
   // 直接输入独立 `/compact` 或 `/new` 时立刻执行内置指令
   if (!attachedSkills.value.length && !attachedFiles.value.length && !attachedImages.value.length) {
@@ -1006,7 +1010,12 @@ watch(
 
 watch(
   () => vault.root,
-  () => void loadSkillList(true),
+  () => {
+    attachedSkills.value = [];
+    attachedFiles.value = [];
+    attachedImages.value = [];
+    void loadSkillList(true);
+  },
 );
 
 function onFocusAiInput() {

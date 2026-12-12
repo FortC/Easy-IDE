@@ -14,7 +14,7 @@
 </template>
 
 <script setup lang="ts">
-import { defineAsyncComponent, onMounted, onUnmounted, ref } from "vue";
+import { defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import Workspace from "./views/Workspace.vue";
 import { t } from "./i18n";
@@ -44,6 +44,16 @@ const agentStore = useAgentStore();
 const consoleStore = useConsoleStore();
 const hotReload = useHotReloadStore();
 const kb = useKeybindingsStore();
+
+// 工作区变化时结束旧的对话请求，避免把历史附件发给另一项目中的本地代理。
+watch(() => vault.root, (root, previous) => {
+  if (!previous) return;
+  agentStore.newSession();
+  agentStore.sessions = [];
+  agentStore.contextSelection = null;
+  agentStore.queuedFiles = [];
+  if (root) void agentStore.refreshSessions();
+}, { flush: "sync" });
 
 let syncTimer: ReturnType<typeof setInterval> | null = null;
 let lastSyncAt = 0;

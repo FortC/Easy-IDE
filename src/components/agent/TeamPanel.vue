@@ -106,9 +106,9 @@
                 :value="task.cli_id"
                 @change="onMemberCliChange(task, $event)"
               >
-                <option value="builtin-api">内置 AI 接口</option>
+                <option v-for="engine in team.modelEngines" :key="engine.id" :value="engine.id">{{ engine.name }}</option>
                 <option v-for="c in team.clis" :key="c.id" :value="c.id">
-                  {{ c.found ? "● " : "○ " }}{{ c.name }}{{ c.found ? "" : "（未安装）" }}
+                  {{ c.found ? "● " : "○ " }}{{ c.name }}{{ c.acp ? " · ACP" : "" }}{{ c.found ? "" : "（未安装）" }}
                 </option>
               </select>
               <button
@@ -181,7 +181,8 @@
           </div>
 
           <!-- 进度条（仅用 transform: scaleX，严守动效红线不改 width） -->
-          <div class="tm-progress-track">
+          <div class="tm-progress-track" role="progressbar" aria-label="任务完成进度"
+            :aria-valuenow="team.activeStats.done + team.activeStats.failed + team.activeStats.cancelled" :aria-valuemin="0" :aria-valuemax="team.activeStats.total || 1">
             <div
               class="tm-progress-fill"
               :class="'st-' + team.active.status"
@@ -232,16 +233,20 @@
           </div>
         </div>
 
-        <!-- 每个成员的任务完成卡片 -->
+        <div class="tm-board-filters" role="group" aria-label="筛选团队任务">
+          <button v-for="filter in filters" :key="filter.key" :aria-pressed="boardFilter === filter.key"
+            @click="boardFilter = filter.key">{{ filter.label }} <span>{{ filter.count }}</span></button>
+        </div>
         <div class="tm-task-list">
+          <p v-if="!visibleTasks.length" class="tm-empty" role="status">当前筛选下没有任务</p>
           <div
-            v-for="(task, idx) in team.active.tasks"
+            v-for="{ task, position } in visibleTasks"
             :key="task.id"
             class="tm-tcard"
             :class="'st-' + task.status"
           >
-            <button class="tm-tcard-head" @click="toggleExpand(task.id)">
-              <span class="tm-mstep">{{ idx + 1 }}</span>
+            <button class="tm-tcard-head" :aria-expanded="isExpanded(task)" @click="toggleExpand(task)">
+              <span class="tm-mstep">{{ position }}</span>
               <span class="tm-trole">{{ task.role }}</span>
               <span class="tm-tcli">{{ task.cli_name }}</span>
               <span class="tm-tstat" :class="'st-' + task.status">
@@ -251,7 +256,7 @@
                 {{ taskStatusLabel(task.status) }}
               </span>
               <span v-if="task.duration_ms != null" class="tm-tdur">{{ fmtDuration(task.duration_ms) }}</span>
-              <Icon :name="expanded.has(task.id) ? 'chevron-down' : 'chevron-right'" :size="12" class="tm-chev" />
+              <Icon name="chevron-right" :size="12" class="tm-chev" />
             </button>
 
             <div class="tm-tsub">
@@ -274,13 +279,15 @@
               </button>
             </div>
 
-            <div v-if="expanded.has(task.id) || task.status === 'running' || task.status === 'failed'" class="tm-tbody">
+            <div v-if="isExpanded(task)" class="tm-tbody">
               <div v-if="task.command_preview" class="tm-tcmd">
                 <code>{{ task.command_preview }}</code>
                 <button v-if="task.output" class="tm-copy-out" @click="copyOutput(task.output)">复制输出</button>
               </div>
               <div v-if="task.error && task.status === 'failed'" class="tm-terr">{{ task.error }}</div>
-              <pre class="tm-tlog">{{ task.output || (task.status === "running" ? "等待成员输出…" : "暂无输出") }}</pre>
+              <button v-if="task.output.length > previewChars" class="tm-mini-op" :aria-expanded="!!fullOutput[task.id]"
+                @click="fullOutput[task.id] = !fullOutput[task.id]">{{ fullOutput[task.id] ? "仅看最近输出" : "查看完整输出" }}</button>
+              <pre class="tm-tlog">{{ (fullOutput[task.id] ? task.output : task.output.slice(-previewChars)) || (task.status === "running" ? "等待成员输出…" : "暂无输出") }}</pre>
             </div>
           </div>
         </div>
@@ -290,7 +297,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import Icon from "../common/Icon.vue";
 import { useTeamStore } from "../../stores/team";
 import { useUiStore } from "../../stores/ui";
@@ -301,7 +308,32 @@ const emit = defineEmits<{ summarize: [prompt: string] }>();
 const team = useTeamStore();
 const ui = useUiStore();
 const planning = ref(false);
-const expanded = ref<Set<string>>(new Set());
+const expansion = ref<Record<string, boolean>>({});
+const fullOutput = ref<Record<string, boolean>>({});
+const previewChars = 12000;
+type BoardFilter = "all" | "running" | "attention" | "done";
+const boardFilter = ref<BoardFilter>("all");
+const filters = computed(() => {
+  const stats = team.activeStats;
+  return [
+    { key: "all", label: "全部", count: stats.total },
+    { key: "running", label: "运行中", count: stats.running },
+    { key: "attention", label: "需处理", count: stats.failed + stats.cancelled },
+    { key: "done", label: "已完成", count: stats.done },
+  ] as const;
+});
+const visibleTasks = computed(() => (team.active?.tasks ?? [])
+  .map((task, index) => ({ task, position: index + 1 }))
+  .filter(({ task }) => {
+    if (boardFilter.value === "all") return true;
+    if (boardFilter.value === "attention") return task.status === "failed" || task.status === "cancelled";
+    return task.status === boardFilter.value;
+  }));
+watch(() => team.active?.id, () => {
+  boardFilter.value = "all";
+  expansion.value = {};
+  fullOutput.value = {};
+});
 
 onMounted(() => {
   void team.init();
@@ -368,11 +400,11 @@ async function confirmStopTask(teamId: string, task: TeamTaskDoc) {
   ui.notify(`已停止「${task.role}」`, "info");
 }
 
-function toggleExpand(taskId: string) {
-  const next = new Set(expanded.value);
-  if (next.has(taskId)) next.delete(taskId);
-  else next.add(taskId);
-  expanded.value = next;
+function isExpanded(task: TeamTaskDoc) {
+  return expansion.value[task.id] ?? (task.status === "running" || task.status === "failed");
+}
+function toggleExpand(task: TeamTaskDoc) {
+  expansion.value[task.id] = !isExpanded(task);
 }
 
 function onSummarize() {
@@ -849,24 +881,37 @@ function fmtDuration(ms: number): string {
   gap: 5px;
 }
 
-/* 成员任务卡片 */
+/* 右栏宽度有限，筛选与任务清单各占一行。 */
+.tm-board-filters { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--background-modifier-border); }
+.tm-board-filters button {
+  padding: 5px 4px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  transition: transform var(--anim-press);
+}
+.tm-board-filters button[aria-pressed="true"] { color: var(--text-normal); box-shadow: inset 0 -2px var(--interactive-accent); }
+.tm-board-filters span { font-variant-numeric: tabular-nums; }
+.tm-empty { padding: 10px 4px; color: var(--text-muted); }
+.tm-tcard-head[aria-expanded="true"] .tm-chev { transform: rotate(90deg); }
+.tm-board-filters button:focus-visible, .tm-tcard-head:focus-visible { outline-offset: -2px; }
+@media (hover: hover) {
+  .tm-board-filters button:active, .tm-tcard-head:active { transform: scale(0.96); }
+}
+
 .tm-task-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
 }
 .tm-tcard {
-  border-radius: var(--radius-m);
-  border: 1px solid var(--background-modifier-border);
+  border-left: 2px solid var(--background-modifier-border);
+  border-bottom: 1px solid var(--background-modifier-border);
   background: var(--background-primary);
   overflow: hidden;
 }
-.tm-tcard.st-running {
-  border-color: var(--interactive-accent);
-}
-.tm-tcard.st-failed {
-  border-color: var(--text-error);
-}
+.tm-tcard.st-running { border-left-color: var(--interactive-accent); }
+.tm-tcard.st-failed { border-left-color: var(--text-error); }
+.tm-tcard.st-done { border-left-color: var(--text-success); }
 .tm-tcard-head {
   width: 100%;
   display: flex;
@@ -874,7 +919,7 @@ function fmtDuration(ms: number): string {
   gap: 6px;
   padding: 8px 9px;
   text-align: left;
-  transition: background var(--anim-hover);
+  transition: transform var(--anim-press);
 }
 .tm-tcard-head:hover {
   background: var(--background-modifier-hover);
@@ -922,6 +967,7 @@ function fmtDuration(ms: number): string {
   flex-shrink: 0;
 }
 .tm-chev {
+  transition: transform var(--anim-enter);
   color: var(--text-faint);
   flex-shrink: 0;
 }
